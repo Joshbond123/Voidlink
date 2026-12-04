@@ -44,6 +44,7 @@ mkdir -p "$WORK/shared/VOIDLINK"
 cp "$REPO_ROOT/install.sh" "$REPO_ROOT/uninstall.sh" "$REPO_ROOT/VERSION" "$WORK/shared/VOIDLINK/"
 [[ ! -f "$REPO_ROOT/README.md" ]] || cp "$REPO_ROOT/README.md" "$WORK/shared/VOIDLINK/"
 cp -r "$REPO_ROOT/bin" "$REPO_ROOT/lib" "$WORK/shared/VOIDLINK/"
+[[ ! -d "$REPO_ROOT/.devcontainer" ]] || cp -r "$REPO_ROOT/.devcontainer" "$WORK/shared/VOIDLINK/"
 find "$WORK/shared/VOIDLINK" -type f \( -name '*.sh' -o -name 'voidlink' \) -exec sed -i 's/\r*$/\r/' {} +
 find "$WORK/shared/VOIDLINK" -type f -exec chmod 644 {} +
 
@@ -69,10 +70,42 @@ if [[ -n "${VL_TEST_SSH_PORT:-}" && -n "${VL_TEST_SSH_KEY:-}" ]]; then
   SSH_USER="${VL_TEST_SSH_USER:-$(id -un)}"
   cat > "$WORK/usr/bin/gh" <<'GHBRIDGE'
 #!/usr/bin/env bash
+# Test bridge: emulates `gh codespace ssh|cp|rebuild` against a REAL local OpenSSH sshd.
 set -u
+if [[ "${1:-}" == "codespace" && "${2:-}" == "cp" ]]; then
+  shift 2
+  [[ -n "${GH_TOKEN:-}" ]] || { echo "bridge: GH_TOKEN missing" >&2; exit 90; }
+  target="" rec=0
+  while (( $# > 0 )); do
+    case "$1" in
+      -c|--codespace) target="$2"; shift 2 ;;
+      -r|--recursive) rec=1; shift ;;
+      -e) shift 2 ;;
+      --) shift; break ;;
+      *) shift ;;
+    esac
+  done
+  src="${1:-}"; dst="${2:-}"
+  printf 'op=cp target=%s rec=%s src=%s dst=%s\n' "$target" "$rec" "$src" "$dst" >> "@WORK@/gh_cp_calls.log"
+  scp_args=(-i "@KEY@" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile="@KNOWN_HOSTS@" -o LogLevel=ERROR -P "@PORT@")
+  (( rec == 1 )) && scp_args+=(-r)
+  [[ "$src" == remote:* ]] && src="@USER@@127.0.0.1:${src#remote:}"
+  [[ "$dst" == remote:* ]] && dst="@USER@@127.0.0.1:${dst#remote:}"
+  exec /usr/bin/scp "${scp_args[@]}" -- "$src" "$dst"
+fi
+if [[ "${1:-}" == "codespace" && "${2:-}" == "rebuild" ]]; then
+  printf 'op=rebuild args=%s\n' "${*:3}" >> "@WORK@/gh_rebuild_calls.log"
+  if [[ -n "${VL_TEST_SSH_SSHD_FAIL_FILE:-}" && -f "$VL_TEST_SSH_SSHD_FAIL_FILE" ]]; then
+    if [[ "$(cat "$VL_TEST_SSH_SSHD_FAIL_FILE" 2>/dev/null)" != "pinned" ]]; then
+      rm -f "$VL_TEST_SSH_SSHD_FAIL_FILE"
+    fi
+  fi
+  echo "Rebuilding container... done (test bridge)"
+  exit 0
+fi
 if [[ "${1:-}" == "codespace" && "${2:-}" == "ssh" && "${3:-}" != "--help" && "${3:-}" != "-h" ]]; then
   shift 2
-  [[ "${GH_TOKEN:-}" != "" ]] || { echo "bridge: GH_TOKEN missing" >&2; exit 90; }
+  [[ -n "${GH_TOKEN:-}" ]] || { echo "bridge: GH_TOKEN missing" >&2; exit 90; }
   target=""
   while (( $# > 0 )); do
     case "$1" in
@@ -81,25 +114,67 @@ if [[ "${1:-}" == "codespace" && "${2:-}" == "ssh" && "${3:-}" != "--help" && "$
       *) shift ;;
     esac
   done
-  is_tty=0; [[ -t 0 && -t 1 ]] && is_tty=1
-  printf 'target=%s tty=%s cmd=%s\n' "$target" "$is_tty" "${*:-<interactive>}" >> "@WORK@/gh_ssh_calls.log"
-  if [[ -n "${VL_TEST_SSH_DROP_FILE:-}" && -f "${VL_TEST_SSH_DROP_FILE}" ]]; then
-    rm -f "${VL_TEST_SSH_DROP_FILE}"
-    echo "ssh: Connection to codespace tunnel reset by peer (simulated single transport drop)" >&2
-    exit 255
-  fi
+  # Correctly separate value-taking OpenSSH options from boolean flags (-tt, -T, -C...).
+  # In `gh codespace ssh -- [opts] [command]`, gh supplies user@localhost itself, so the
+  # first non-option token begins the remote command.
   ssh_flags=()
-  while (( $# >= 2 )) && [[ "$1" == -* ]]; do
-    ssh_flags+=("$1" "$2"); shift 2
+  while (( $# > 0 )) && [[ "$1" == -* ]]; do
+    case "$1" in
+      -i|-o|-p|-l|-F|-J|-b|-c|-D|-E|-e|-I|-L|-m|-O|-Q|-R|-S|-W|-w)
+        if (( $# < 2 )); then
+          echo "bridge: SSH option $1 requires a value" >&2
+          exit 64
+        fi
+        ssh_flags+=("$1" "$2")
+        shift 2
+        ;;
+      --) shift; break ;;
+      -*) ssh_flags+=("$1"); shift ;;
+    esac
   done
-  while (( $# >= 1 )) && [[ "$1" == -* ]]; do
-    ssh_flags+=("$1"); shift
+  is_tty=0; [[ -t 0 && -t 1 ]] && is_tty=1
+  printf 'target=%s tty=%s flags=%s cmd=%s\n' "$target" "$is_tty" "${ssh_flags[*]:-}" "${*:-<interactive>}" >> "@WORK@/gh_ssh_calls.log"
+
+  # Simulated host-agent StartRemoteServerAsync failure (exact cli/cli error string).
+  if [[ -n "${VL_TEST_SSH_SSHD_FAIL_FILE:-}" && -f "$VL_TEST_SSH_SSHD_FAIL_FILE" ]]; then
+    remaining="$(cat "$VL_TEST_SSH_SSHD_FAIL_FILE" 2>/dev/null || printf 'always')"
+    echo "error getting ssh server details: failed to start SSH server: Please check if an SSH server is installed in the container." >&2
+    if [[ "$remaining" =~ ^[0-9]+$ ]] && (( remaining > 1 )); then
+      printf '%s\n' "$(( remaining - 1 ))" > "$VL_TEST_SSH_SSHD_FAIL_FILE"
+    elif [[ "$remaining" == "1" ]]; then
+      rm -f "$VL_TEST_SSH_SSHD_FAIL_FILE"
+    fi
+    exit 1
+  fi
+
+  drop_mode="${VL_TEST_SSH_DROP_MODE:-all}"
+  is_probe_or_cmd=0
+  [[ "${1:-}" == "bash" && "${2:-}" == "-s" ]] && is_probe_or_cmd=1
+  if [[ -n "${VL_TEST_SSH_DROP_FILE:-}" && -f "$VL_TEST_SSH_DROP_FILE" ]]; then
+    if [[ "$drop_mode" == "all" ]] || { [[ "$drop_mode" == "interactive" ]] && (( is_probe_or_cmd == 0 )); }; then
+      rm -f "$VL_TEST_SSH_DROP_FILE"
+      echo "ssh: Connection to codespace tunnel reset by peer (simulated single transport drop)" >&2
+      exit 255
+    fi
+  fi
+
+  # Strip client key options already injected by the bridge so the harness key authenticates.
+  filtered=()
+  i=0
+  while (( i < ${#ssh_flags[@]} )); do
+    f="${ssh_flags[$i]}"
+    if [[ "$f" == "-i" ]]; then
+      i=$(( i + 2 ))
+      continue
+    fi
+    filtered+=("$f")
+    i=$(( i + 1 ))
   done
   exec /usr/bin/ssh \
     -i "@KEY@" -o IdentitiesOnly=yes \
     -o StrictHostKeyChecking=no -o UserKnownHostsFile="@KNOWN_HOSTS@" \
     -o LogLevel=ERROR -p "@PORT@" \
-    ${ssh_flags[@]+"${ssh_flags[@]}"} "@USER@@127.0.0.1" ${1+"$@"}
+    ${filtered[@]+"${filtered[@]}"} "@USER@@127.0.0.1" ${1+"$@"}
 fi
 exec "@REAL_GH@" "$@"
 GHBRIDGE

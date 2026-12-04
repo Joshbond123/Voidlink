@@ -33,8 +33,8 @@ vl_ui_init() {
     C_BOLD=$'\033[1m'
     C_DIM=$'\033[2m'
     C_BG=$'\033[48;5;16m'
-    C_PANEL=$'\033[48;5;233m'
-    C_PANEL_HI=$'\033[48;5;234m'
+    C_PANEL=$'\033[22;38;5;252;48;5;233m'
+    C_PANEL_HI=$'\033[22;38;5;255;48;5;234m'
     if [[ "${colors:-0}" =~ ^[0-9]+$ ]] && (( colors >= 256 || VOIDLINK_FORCE_COLOR == 1 )); then
       C_CRIMSON=$'\033[38;5;196m'
       C_BLOOD=$'\033[38;5;160m'
@@ -46,6 +46,9 @@ vl_ui_init() {
       C_MUTED=$'\033[38;5;242m'
       C_OK=$'\033[38;5;84m'
       C_WARN=$'\033[38;5;214m'
+      C_CYAN=$'\033[38;5;45m'
+      C_ICE=$'\033[38;5;117m'
+      C_WALL=$'\033[38;5;236m'
       C_ERR_BG=$'\033[48;5;52m'
     else
       C_CRIMSON=$'\033[91m'
@@ -58,15 +61,18 @@ vl_ui_init() {
       C_MUTED=$'\033[90m'
       C_OK=$'\033[92m'
       C_WARN=$'\033[93m'
+      C_CYAN=$'\033[96m'
+      C_ICE=$'\033[36m'
+      C_WALL=$'\033[90m'
       C_ERR_BG=$'\033[41m'
       C_BG=$'\033[40m'
-      C_PANEL=$'\033[40m'
-      C_PANEL_HI=$'\033[40m'
+      C_PANEL=$'\033[22;37;40m'
+      C_PANEL_HI=$'\033[22;97;40m'
     fi
   else
     C_RESET="" C_BOLD="" C_DIM="" C_BG="" C_PANEL="" C_PANEL_HI=""
     C_CRIMSON="" C_BLOOD="" C_EMBER="" C_BORDER="" C_GLOW=""
-    C_TEXT="" C_BRIGHT="" C_MUTED="" C_OK="" C_WARN="" C_ERR_BG=""
+    C_TEXT="" C_BRIGHT="" C_MUTED="" C_OK="" C_WARN="" C_CYAN="" C_ICE="" C_WALL="" C_ERR_BG=""
   fi
 
   local loc="${LC_ALL:-${LC_CTYPE:-${LANG:-}}}"
@@ -258,25 +264,191 @@ vl_section_label() {
   printf '  %b%s%b\n' "$C_BLOOD$C_BOLD" "$text" "$C_RESET"
 }
 
+# Deterministic ambient circuit-grid wallpaper row (pure bash, no external deps).
+# Renders a subtle obsidian grid with crimson traces and ice-cyan node pulses.
+vl_wallpaper_line() {
+  local width="$1" row="$2"
+  local w_eff="$width"
+  (( w_eff > 94 )) && w_eff=94
+  local dot="$G_SEP" trace="$G_H" node="+" light="$G_SCAN"
+  if (( VL_UTF8 )); then node="┼"; fi
+  local out="" i ch="" col="$C_WALL"
+  for (( i = 0; i < w_eff; i++ )); do
+    local h=$(( (i * 37 + row * 53 + i * row * 7) % 97 ))
+    col="$C_WALL"
+    if (( row % 2 == 1 && (h % 5 == 0 || (i > 8 && i < w_eff - 8 && i % 11 == row)) )); then
+      ch="$trace"
+      (( h % 13 == 0 )) && col="$C_GLOW"
+    elif (( h == 3 || h == 19 || h == 71 )); then
+      ch="$node"
+      if (( h == 19 )); then col="$C_GLOW"; else col="$C_WALL"; fi
+    elif (( h == 42 || h == 84 )); then
+      ch="$light"
+      col="$C_GLOW"
+    else
+      ch="$dot"
+    fi
+    out+="${col}${ch}"
+  done
+  printf '%s%b' "$out" "$C_RESET"
+}
+
+vl_render_wallpaper_banner() {
+  local w=$(( VL_W - 2 ))
+  (( w > 94 )) && w=94
+  local r=0
+  printf ' %b%s%s%s%b\n' "$C_GLOW" "$G_DTL" "$(vl_repeat "$G_DH" "$w")" "$G_DTR" "$C_RESET"
+  for r in 0 1 2; do
+    local bg_line=""
+    bg_line="$(vl_wallpaper_line "$w" "$r")"
+    if (( r == 1 )); then
+      # Center the brand lockup inside the wallpaper band.
+      local lockup="  VOIDLINK  "
+      local tag="SECURE CODESPACES UPLINK"
+      (( VL_COLS < 68 )) && tag="SECURE UPLINK"
+      local right_tag="v${VOIDLINK_VERSION} "
+      local lp="  ${C_CRIMSON}${C_BOLD}${G_SCAN}${G_SCAN}${C_RESET}${C_BRIGHT}${C_BOLD} VOIDLINK ${C_RESET}${C_BORDER}${G_DV}${C_RESET} ${C_ICE}${tag}${C_RESET}"
+      local lvis rvis pad
+      lvis="$(vl_visible_len "$lp")"
+      rvis="$(vl_visible_len "$right_tag")"
+      pad=$(( w - lvis - rvis ))
+      (( pad < 1 )) && { lp="$(vl_truncate "$lp" $(( w - rvis - 1 )))"; lvis="$(vl_visible_len "$lp")"; pad=$(( w - lvis - rvis )); }
+      printf ' %b%s%b%b%*s%b%s%b%s%b\n' \
+        "$C_GLOW" "$G_DV" "$C_PANEL" "$lp" "$pad" "" "$C_MUTED" "$right_tag" "$C_GLOW" "$G_DV" "$C_RESET"
+    else
+      printf ' %b%s%b%s%b%s%b\n' "$C_GLOW" "$G_DV" "$C_PANEL" "$bg_line" "$C_GLOW" "$G_DV" "$C_RESET"
+    fi
+  done
+  printf ' %b%s%s%s%b\n' "$C_GLOW" "$G_DBL" "$(vl_repeat "$G_DH" "$w")" "$G_DBR" "$C_RESET"
+}
+
+# Subtle one-shot boot scanline (<0.35s), TTY-only and disabled with VOIDLINK_ANIM=0.
+vl_boot_scan() {
+  [[ "${VOIDLINK_ANIM:-1}" == "1" ]] || return 0
+  [[ "${VOIDLINK_BOOT_SCAN_DONE:-0}" == "1" ]] && return 0
+  vl_has_tty || return 0
+  VOIDLINK_BOOT_SCAN_DONE=1
+  local w=$(( VL_W > 64 ? 64 : VL_W )) i
+  printf '\033[?25l' > /dev/tty 2>/dev/null || true
+  for i in 0 1 2 3 4; do
+    printf '\r  %bINIT UPLINK %b%s%b%s %d%%%b' \
+      "$C_CRIMSON" "$C_BLOOD" "$(vl_repeat "$G_DH" $(( i * w / 5 )))" \
+      "$C_GLOW" "$(vl_repeat "$G_H" $(( w - i * w / 5 )))" "$(( i * 25 ))" "$C_RESET" > /dev/tty 2>/dev/null || break
+    sleep 0.05 2>/dev/null || break
+  done
+  printf '\r\033[K\033[?25h' > /dev/tty 2>/dev/null || true
+}
+
+# Captures a panel rendered at a specific width into a newline-delimited string.
+vl_capture_at_width() {
+  local saved_w="$VL_W" width="$1" out
+  shift
+  VL_W="$width"
+  out="$("$@")"
+  VL_W="$saved_w"
+  printf '%s' "$out"
+}
+
+# Renders two panels side-by-side at exact column widths.
+# Total visible width: (left_w + 1) + gap + (right_w + 1).
+vl_render_side_by_side() {
+  local left_w="$1" right_w="$2" gap="${3:-1}" left_fn="$4" right_fn="$5"
+  local left_out right_out target_total=$(( left_w + 1 )) i=0 max_lines=0
+  left_out="$(vl_capture_at_width "$left_w" "$left_fn")"
+  right_out="$(vl_capture_at_width "$right_w" "$right_fn")"
+  local -a L_LINES=() R_LINES=()
+  mapfile -t L_LINES <<< "$left_out"
+  mapfile -t R_LINES <<< "$right_out"
+  max_lines="${#L_LINES[@]}"
+  (( ${#R_LINES[@]} > max_lines )) && max_lines="${#R_LINES[@]}"
+  for (( i = 0; i < max_lines; i++ )); do
+    local lline="${L_LINES[$i]:-}" rline="${R_LINES[$i]:-}" vis pad
+    vis="$(vl_visible_len "$lline")"
+    pad=$(( target_total - vis + gap ))
+    (( pad < gap )) && pad=$gap
+    printf '%s%*s%s\n' "$lline" "$pad" "" "$rline"
+  done
+}
+
+# Opt-in Termux:Style color palette matching VOIDLINK's obsidian/crimson/ice theme.
+# Never overwrites an existing colors.properties without a timestamped backup.
+vl_termux_apply_theme() {
+  local tdir="${HOME}/.termux" tfile="${HOME}/.termux/colors.properties"
+  if [[ -f "$tfile" ]]; then
+    if grep -q '^# VOIDLINK OBSIDIAN THEME' "$tfile" 2>/dev/null; then
+      vl_notify OK "Termux already uses the VOIDLINK obsidian theme ($tfile)."
+      return 0
+    fi
+    if ! vl_confirm "Back up and replace $tfile with VOIDLINK's obsidian/crimson palette?" "yes"; then
+      vl_notify INFO "Termux theme unchanged."
+      return 1
+    fi
+    local bak=""
+    bak="$tfile.bak.$(date +%Y%m%d%H%M%S 2>/dev/null || vl_now)"
+    cp -p "$tfile" "$bak" 2>/dev/null && vl_notify INFO "Existing Termux colors backed up to $bak"
+  fi
+  mkdir -p "$tdir" 2>/dev/null || { vl_notify ERROR "Cannot create $tdir"; return 1; }
+  cat > "$tfile" <<'THEME'
+# VOIDLINK OBSIDIAN THEME — dark cybersecurity palette
+background=#07080a
+foreground=#e8eaed
+cursor=#ff1744
+color0=#0b0d10
+color1=#ff1744
+color2=#00e676
+color3=#ffb300
+color4=#2979ff
+color5=#d500f9
+color6=#00e5ff
+color7=#cfd8dc
+color8=#546e7a
+color9=#ff5252
+color10=#69f0ae
+color11=#ffd740
+color12=#40c4ff
+color13=#e040fb
+color14=#84ffff
+color15=#ffffff
+THEME
+  chmod 600 "$tfile" 2>/dev/null || true
+  vl_notify OK "Applied VOIDLINK obsidian palette to $tfile. Run 'termux-reload-settings' or restart Termux."
+  return 0
+}
+
 vl_render_brand() {
-  if (( VL_COMPACT )); then
-    local tag="REMOTE OPS // CODESPACES"
-    local left="  ${C_CRIMSON}${C_BOLD}${G_SCAN}${G_SCAN} VOIDLINK ${C_MUTED}v${VOIDLINK_VERSION} ${C_BORDER}${G_V} ${C_EMBER}${tag}${C_RESET}"
-    printf '%s\n' "$(vl_truncate "$left" "$VL_COLS")"
-    printf '  %b%s%b\n' "$C_GLOW" "$(vl_repeat "$G_DH" "$(( VL_W > 46 ? 46 : VL_W ))")" "$C_RESET"
+  if (( VL_COMPACT || VL_LINES < 44 )); then
+    if (( VL_LINES < 19 )); then
+      local left="  ${C_CRIMSON}${C_BOLD}${G_SCAN}${G_SCAN} VOIDLINK ${C_MUTED}v${VOIDLINK_VERSION} ${C_BORDER}${G_V} ${C_ICE}SECURE UPLINK${C_RESET}"
+      printf '%s\n' "$(vl_truncate "$left" "$VL_COLS")"
+    else
+      vl_render_wallpaper_banner
+    fi
   else
-    printf '%b' "$C_BLOOD$C_BOLD"
-    cat <<'LOGO'
-  ██╗   ██╗ ██████╗ ██╗██████╗ ██╗     ██╗███╗   ██╗██╗  ██╗
-  ██║   ██║██╔═══██╗██║██╔══██╗██║     ██║████╗  ██║██║ ██╔╝
-  ██║   ██║██║   ██║██║██║  ██║██║     ██║██╔██╗ ██║█████╔╝
-  ╚██╗ ██╔╝██║   ██║██║██║  ██║██║     ██║██║╚██╗██║██╔═██╗
-   ╚████╔╝ ╚██████╔╝██║██████╔╝███████╗██║██║ ╚████║██║  ██╗
-    ╚═══╝   ╚═════╝ ╚═╝╚═════╝ ╚══════╝╚═╝╚═╝  ╚═══╝╚═╝  ╚═╝
-LOGO
-    printf '%b  %sREMOTE CYBERSECURITY OPERATIONS TERMINAL%b  %b[v%s]%b\n' \
-      "$C_EMBER" "" "$C_RESET" "$C_MUTED" "$VOIDLINK_VERSION" "$C_RESET"
-    printf '  %b%s%b\n' "$C_GLOW" "$(vl_repeat "$G_DH" 64)" "$C_RESET"
+    # Wide terminal: wallpaper side rails frame the block logo + tagline.
+    printf ' %b%s%s%s%b\n' "$C_GLOW" "$G_DTL" "$(vl_repeat "$G_DH" 66)" "$G_DTR" "$C_RESET"
+    local logo_lines=(
+      '██╗   ██╗ ██████╗ ██╗██████╗ ██╗     ██╗███╗   ██╗██╗  ██╗'
+      '██║   ██║██╔═══██╗██║██╔══██╗██║     ██║████╗  ██║██║ ██╔╝'
+      '██║   ██║██║   ██║██║██║  ██║██║     ██║██╔██╗ ██║█████╔╝'
+      '╚██╗ ██╔╝██║   ██║██║██║  ██║██║     ██║██║╚██╗██║██╔═██╗'
+      ' ╚████╔╝ ╚██████╔╝██║██████╔╝███████╗██║██║ ╚████║██║  ██╗'
+      '  ╚═══╝   ╚═════╝ ╚═╝╚═════╝ ╚══════╝╚═╝╚═╝  ╚═══╝╚═╝  ╚═╝'
+    )
+    local li row_txt
+    for li in "${logo_lines[@]}"; do
+      if (( VL_UTF8 )); then
+        row_txt="$(vl_pad_text " ${C_CRIMSON}${C_BOLD}${li}" 66)"
+        printf ' %b%s%b%s%b%s\n' "$C_GLOW" "$G_DV" "$C_PANEL" "$row_txt" "$C_GLOW" "$G_DV$C_RESET"
+      else
+        row_txt="$(vl_pad_text " ${C_CRIMSON}${C_BOLD}VOIDLINK${C_PANEL} ${C_ICE}// SECURE CODESPACES UPLINK" 66)"
+        printf ' %b%s%b%s%b%s\n' "$C_GLOW" "$G_DV" "$C_PANEL" "$row_txt" "$C_GLOW" "$G_DV$C_RESET"
+        break
+      fi
+    done
+    local tag_txt=" ${C_ICE}REMOTE CYBERSECURITY OPERATIONS TERMINAL${C_PANEL} ${C_MUTED}[v${VOIDLINK_VERSION}]"
+    row_txt="$(vl_pad_text "$tag_txt" 66)"
+    printf ' %b%s%b%s%b%s\n' "$C_GLOW" "$G_DV" "$C_PANEL" "$row_txt" "$C_GLOW" "$G_DV$C_RESET"
+    printf ' %b%s%s%s%b\n' "$C_GLOW" "$G_DBL" "$(vl_repeat "$G_DH" 66)" "$G_DBR" "$C_RESET"
   fi
 }
 

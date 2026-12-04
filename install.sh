@@ -82,12 +82,13 @@ declare -A CMD_PKG=(
   [jq]="jq"
   [gh]="gh"
   [ssh]="openssh"
+  [ssh-keygen]="openssh"
   [stty]="coreutils"
   [sed]="sed"
   [tput]="ncurses-utils"
 )
 missing_pkgs=()
-for cmd in curl jq gh ssh stty sed tput; do
+for cmd in curl jq gh ssh ssh-keygen stty sed tput; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     missing_pkgs+=("${CMD_PKG[$cmd]}")
   fi
@@ -141,6 +142,10 @@ cp "$SOURCE_DIR"/lib/*.sh "$STAGE_DIR/lib/"
 for extra in uninstall.sh README.md TEST_REPORT.md VERSION; do
   [[ ! -f "$SOURCE_DIR/$extra" ]] || cp "$SOURCE_DIR/$extra" "$STAGE_DIR/$extra"
 done
+if [[ -d "$SOURCE_DIR/.devcontainer" ]]; then
+  mkdir -p "$STAGE_DIR/.devcontainer"
+  cp "$SOURCE_DIR"/.devcontainer/* "$STAGE_DIR/.devcontainer/"
+fi
 
 # Normalize Windows/Android-editor CRLF endings so case patterns & shebangs never break.
 # Rewrite shebangs to $PREFIX/bin/bash because Android lacks /usr/bin/env.
@@ -153,6 +158,11 @@ normalize_script() {
 for f in "$STAGE_DIR/bin/voidlink" "$STAGE_DIR"/lib/*.sh; do
   normalize_script "$f"
 done
+if [[ -d "$STAGE_DIR/.devcontainer" ]]; then
+  for f in "$STAGE_DIR"/.devcontainer/*; do
+    [[ ! -f "$f" ]] || sed -i -e 's/\r$//' -e "1s|^#!.*bash.*|#!${PREFIX}/bin/bash|" "$f"
+  done
+fi
 if [[ -f "$STAGE_DIR/uninstall.sh" ]]; then
   normalize_script "$STAGE_DIR/uninstall.sh"
   # Record actual install prefix/path so uninstall works in a fresh shell.

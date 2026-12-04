@@ -16,7 +16,16 @@ vl_state_default_json() {
     selected_display: "",
     selected_repo: "",
     selected_machine: "",
+    selected_devcontainer: "",
+    selected_tunnel_ready: false,
+    selected_retention: "",
+    selected_pending: false,
     connection_status: "IDLE",
+    ssh_health: "UNTESTED",
+    last_ssh_verified_at: "",
+    last_ssh_error_kind: "none",
+    remote_endpoint: "",
+    remote_workdir: "",
     last_session_codespace: "",
     last_session_at: "",
     last_session_exit: null,
@@ -61,6 +70,12 @@ vl_state_init() {
     fi
     [[ -e "$STATE_FILE" ]] || vl_state_flush
   fi
+  # A freshly started process has no live SSH child: never report stale CONNECTED.
+  case "$(vl_state_get connection_status "IDLE")" in
+    CONNECTED|CONNECTING*|RECONNECTING*)
+      vl_state_merge '{"connection_status": "IDLE (previous session closed)", "ssh_health": "UNTESTED"}' || true
+      ;;
+  esac
   vl_cache_load
 }
 
@@ -141,6 +156,20 @@ vl_cache_save() {
         location: (.location // ""),
         web_url: (.web_url // ""),
         retention_period_minutes: (.retention_period_minutes // null),
+        retention_expires_at: (.retention_expires_at // ""),
+        devcontainer_path: (.devcontainer_path // ""),
+        pending_operation: (if .pending_operation == null or .pending_operation == false then false else true end),
+        tunnel_ready: (
+          .state == "Available"
+          and (.pending_operation == null or .pending_operation == false)
+          and (((.connection.tunnelProperties // {}) |
+            ((.connectAccessToken // "") | length > 0)
+            and ((.managePortsAccessToken // "") | length > 0)
+            and ((.serviceUri // "") | length > 0)
+            and ((.tunnelId // "") | length > 0)
+            and ((.clusterId // "") | length > 0)
+            and ((.domain // "") | length > 0)))
+        ),
         prebuild: (.prebuild // null)
       }]
     } |

@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # Sourced library module: cross-module globals are consumed by bin/voidlink and sibling libs.
 # shellcheck disable=SC2034
-# VOIDLINK — GitHub Codespaces lifecycle controller & interactive SSH transport.
+# VOIDLINK — GitHub Codespaces lifecycle controller (SSH transport lives in lib/ssh.sh).
 [[ -n "${_VOIDLINK_CONTROLLER_LOADED:-}" ]] && return 0
 _VOIDLINK_CONTROLLER_LOADED=1
 
@@ -44,8 +44,10 @@ vl_require_live_auth() {
 
 vl_cs_clear_missing_selection() {
   local missing="$1"
-  vl_state_merge "$(jq -nc '{
-    selected_codespace: "", selected_display: "", selected_repo: "", selected_machine: ""
+  vl_state_merge "$(jq -nc --arg m "$missing" '{
+    selected_codespace: "", selected_display: "", selected_repo: "", selected_machine: "",
+    selected_devcontainer: "", selected_tunnel_ready: false, selected_retention: "", selected_pending: false,
+    ssh_health: (if .last_session_codespace == $m then "UNTESTED" else (.ssh_health // "UNTESTED") end)
   }')" || true
   VL_SELECTION_NOTICE="Selected Codespace '${missing}' was not found on GitHub (deleted or access revoked). Deleted Codespaces and their unbacked-up data cannot be recovered automatically."
   vl_log WARN "$VL_SELECTION_NOTICE"
@@ -106,7 +108,13 @@ vl_cs_refresh() {
         selected_codespace: $e.name,
         selected_display: $e.display_name,
         selected_repo: $e.repo,
-        selected_machine: $e.machine_display
+        selected_machine: $e.machine_display,
+        selected_devcontainer: ($e.devcontainer_path // ""),
+        selected_tunnel_ready: ($e.tunnel_ready // false),
+        selected_retention: ($e.retention_expires_at // ""),
+        selected_pending: ($e.pending_operation // false),
+        ssh_health: (if ($e.state // "") != "Available" and .connection_status == "IDLE"
+                     then "UNTESTED" else (.ssh_health // "UNTESTED") end)
       }')" || true
     fi
   fi
@@ -311,7 +319,13 @@ vl_cs_select() {
     selected_codespace: $e.name,
     selected_display: $e.display_name,
     selected_repo: $e.repo,
-    selected_machine: $e.machine_display
+    selected_machine: $e.machine_display,
+    selected_devcontainer: ($e.devcontainer_path // ""),
+    selected_tunnel_ready: ($e.tunnel_ready // false),
+    selected_retention: ($e.retention_expires_at // ""),
+    selected_pending: ($e.pending_operation // false),
+    ssh_health: (if ($e.state // "") != "Available" and .connection_status == "IDLE"
+                 then "UNTESTED" else (.ssh_health // "UNTESTED") end)
   }')" || return 1
   VL_TARGET="$name"
   vl_notify OK "Target locked: ${name} [${state}] (${repo})"
@@ -344,8 +358,23 @@ vl_cs_ensure_selected() {
 }
 
 # Menu [3] — Start Codespace (idempotent).
+# Usage: vl_cs_start [with-tunnel] [EXPLICIT_NAME]
+# When EXPLICIT_NAME is passed (reconnect / retry), never overwrite it from selected_codespace.
 vl_cs_start() {
-  vl_cs_ensure_selected || return 1
+  local mode="" explicit_name="" arg
+  for arg in "$@"; do
+    case "$arg" in
+      with-tunnel) mode="with-tunnel" ;;
+      plain) ;;
+      *) explicit_name="$arg" ;;
+    esac
+  done
+  if [[ -n "$explicit_name" ]]; then
+    vl_require_live_auth || { vl_pause; return 1; }
+    VL_TARGET="$explicit_name"
+  else
+    vl_cs_ensure_selected || return 1
+  fi
   local name="$VL_TARGET"
   vl_spinner_start "Reading current state of '$name'"
   if ! vl_cs_get_live "$name"; then
@@ -359,12 +388,25 @@ vl_cs_start() {
   enc="$(vl_urlencode "$name")"
 
   if [[ "$state" == "Available" ]]; then
+    if [[ "$mode" == "with-tunnel" ]]; then
+      vl_cs_wait_tunnel_ready "$name"
+      return $?
+    fi
     vl_notify OK "'$name' is already running (Available)."
     vl_cs_refresh quiet || true
     return 0
   fi
 
   case "$state" in
+    ShuttingDown|Stopping)
+      vl_notify INFO "'$name' is still shutting down (${state}) — waiting for Shutdown before starting."
+      vl_cs_poll_until "$name" "Shutdown" "$VL_STOP_TIMEOUT" || return $?
+      vl_notify INFO "Requesting start for '$name' now that Shutdown completed..."
+      if ! vl_api_request POST "/user/codespaces/$enc/start"; then
+        vl_notify ERROR "Start after shutdown failed (HTTP $VL_HTTP_CODE): $VL_API_MESSAGE"
+        return 1
+      fi
+      ;;
     Starting|Provisioning|Queued|Created|Awaiting|Rebuilding)
       vl_notify INFO "'$name' is already transitioning (${state}) — waiting for Available."
       ;;
@@ -389,7 +431,14 @@ vl_cs_start() {
       ;;
   esac
 
-  vl_cs_poll_until "$name" "Available" "$VL_START_TIMEOUT"
+  if ! vl_cs_poll_until "$name" "Available" "$VL_START_TIMEOUT"; then
+    return $?
+  fi
+  if [[ "$mode" == "with-tunnel" ]]; then
+    vl_cs_wait_tunnel_ready "$name"
+    return $?
+  fi
+  return 0
 }
 
 # Menu [4] — Stop Codespace (with explicit confirmation & actual result).
@@ -454,7 +503,7 @@ vl_cs_stop() {
 
   if vl_cs_poll_until "$name" "Shutdown" "$VL_STOP_TIMEOUT"; then
     if [[ "$(vl_state_get last_session_codespace "")" == "$name" ]]; then
-      vl_state_set_str connection_status "IDLE" || true
+      vl_state_merge '{"connection_status": "IDLE", "ssh_health": "STOPPED", "selected_tunnel_ready": false}' || true
     fi
     return 0
   fi
@@ -559,6 +608,13 @@ vl_cs_info() {
   vl_kv "CREATED" "$(jq -r '.created_at // "-"' <<< "$j")"
   vl_kv "LAST USED" "$(jq -r '.last_used_at // "-"' <<< "$j")"
   vl_kv "DEVCONT" "$(jq -r '.devcontainer_path // "default"' <<< "$j")"
+  vl_kv "PENDING" "$(jq -r '.pending_operation // false' <<< "$j")"
+  if vl_tunnel_ready_from_json "$j"; then
+    vl_kv "TUNNEL" "${C_OK}ready (credentials issued)${C_PANEL}"
+  else
+    vl_kv "TUNNEL" "${C_WARN}not issued via this endpoint${C_PANEL}"
+  fi
+  vl_kv "SSH PROBE" "$(vl_state_get ssh_health "UNTESTED") @ $(vl_state_get last_ssh_verified_at "never")"
   if jq -e '.last_known_stop_notice != null and .last_known_stop_notice != ""' <<< "$j" >/dev/null 2>&1; then
     vl_kv "NOTICE" "$(jq -r '.last_known_stop_notice' <<< "$j")"
   fi
@@ -642,6 +698,35 @@ vl_cs_create() {
   default_branch="$(jq -r '.default_branch // "main"' "$VL_BODY_FILE")"
   vl_is_uint "$repo_id" || { vl_notify ERROR "GitHub did not return a numeric repository ID."; return 1; }
 
+  # Duplicate prevention: discover existing Codespaces for this repository first so
+  # users reconnect to an existing VM instead of silently provisioning duplicates.
+  if vl_cs_refresh quiet; then
+    local dup_count dup_action=""
+    dup_count="$(jq --arg r "$repo" '[.codespaces[] | select(.repo == $r)] | length' <<< "$VL_CACHE_JSON")"
+    if (( dup_count > 0 )); then
+      vl_panel_begin "EXISTING CODESPACES" "$dup_count FOUND"
+      vl_panel_line "${C_MUTED}REPO${C_PANEL} ${C_BRIGHT}$(vl_truncate "$repo" $(( VL_W - 10 )))${C_PANEL}"
+      local drow dn dst dbr
+      while IFS= read -r drow; do
+        dn="$(jq -r '.name' <<< "$drow")"
+        dst="$(jq -r '.state' <<< "$drow")"
+        dbr="$(jq -r '.branch // "-"' <<< "$drow")"
+        vl_panel_line "  ${C_CRIMSON}${G_PTR}${C_PANEL} ${dn}  $(vl_state_badge "$dst")  ${C_MUTED}[${dbr}]${C_PANEL}"
+      done < <(jq -c --arg r "$repo" '.codespaces[] | select(.repo == $r)' <<< "$VL_CACHE_JSON")
+      vl_panel_line "${C_WARN}Reusing an existing Codespace preserves its disk & avoids extra quota.${C_PANEL}"
+      vl_panel_line "  ${C_CRIMSON}${C_BOLD}[1]${C_PANEL} Select & reuse an existing Codespace (recommended)"
+      vl_panel_line "  ${C_CRIMSON}${C_BOLD}[2]${C_PANEL} Continue provisioning a separate Codespace"
+      vl_panel_line "  ${C_MUTED}[0]${C_PANEL} Cancel"
+      vl_panel_end
+      vl_read_line "  ${C_CRIMSON}DUPLICATE CHECK${C_RESET} ${G_PTR} " dup_action "1" || return 1
+      case "${dup_action//[$' \t\r']/}" in
+        1) vl_cs_select; return $? ;;
+        2) ;;
+        *) vl_notify INFO "Creation cancelled — existing Codespaces left untouched."; return 0 ;;
+      esac
+    fi
+  fi
+
   # Step 2: Machine catalog (optional when API denies or repo has none).
   local machines_json="[]" machine="" mcount=0
   vl_spinner_start "Querying available machine SKUs for $repo"
@@ -709,6 +794,40 @@ vl_cs_create() {
     return 1
   fi
 
+  # Pre-flight devcontainer check: warn if custom image/Dockerfile lacks sshd so
+  # `gh codespace ssh` does not fail immediately after creation.
+  if [[ -z "$devcont" ]]; then
+    local dc_probe="" dc_candidate dc_enc dc_status="default (universal image includes sshd)"
+    for dc_candidate in .devcontainer/devcontainer.json .devcontainer.json devcontainer.json; do
+      dc_enc="$(vl_urlencode "$dc_candidate")"
+      if vl_api_request GET "/repos/$repo/contents/$dc_enc?ref=$(vl_urlencode "$ref")" >/dev/null 2>&1; then
+        if [[ "$(jq -r '.encoding // ""' "$VL_BODY_FILE")" == "base64" ]]; then
+          dc_probe="$(jq -r '.content // ""' "$VL_BODY_FILE" | tr -d '\n' | base64 -d 2>/dev/null || true)"
+          devcont="$dc_candidate"
+          break
+        fi
+      fi
+    done
+    if [[ -n "$dc_probe" ]] && jq -e 'type == "object"' >/dev/null 2>&1 <<< "$dc_probe"; then
+      if jq -e '(.features // {}) | to_entries | any(.key | test("devcontainers/features/sshd"))' >/dev/null 2>&1 <<< "$dc_probe"; then
+        dc_status="sshd feature present"
+      elif jq -e '(.image // "" | test("mcr\.microsoft\.com/(devcontainers|vscode-devcontainers)/"))' >/dev/null 2>&1 <<< "$dc_probe"; then
+        dc_status="official devcontainers image (includes sshd)"
+      else
+        dc_status="CUSTOM image/Dockerfile WITHOUT sshd feature"
+        vl_panel_begin "SSH SERVER WARNING" "$devcont"
+        vl_panel_line "${C_WARN}This devcontainer does not declare ghcr.io/devcontainers/features/sshd:1.${C_PANEL}"
+        vl_panel_line "${C_MUTED}Custom minimal images often fail: 'failed to start SSH server'.${C_PANEL}"
+        vl_panel_end
+        if vl_confirm "Commit the devcontainer sshd:1 + ensure-sshd.sh fix to $repo before creating?" "yes"; then
+          vl_ssh_commit_devcontainer_fix "$repo" "$devcont" || true
+          vl_pause
+        fi
+      fi
+    fi
+    vl_notify INFO "Devcontainer SSH pre-check: $dc_status"
+  fi
+
   vl_panel_begin "CONFIRM PROVISIONING" "BILLING / QUOTA NOTICE"
   vl_kv "REPO" "$repo (id $repo_id)"
   vl_kv "REF" "$ref"
@@ -771,186 +890,76 @@ vl_cs_create() {
       vl_pause
       return 1
     fi
+  fi
+  if vl_cs_wait_tunnel_ready "$new_name"; then
+    vl_notify OK "'$new_name' is Available, tunnel-ready, and selected. Container postStart (sshd) may still be finishing."
   else
-    vl_notify OK "'$new_name' is Available and selected."
+    vl_notify WARN "'$new_name' is Available and selected, but tunnel credentials are still provisioning. Use [1] Connect shortly."
   fi
   return 0
 }
 
-# ---- SSH transport ------------------------------------------------------------
+# ---- Connect / Terminal / Reconnect orchestration (transport in lib/ssh.sh) ----
 
-vl_gh_exec() {
-  # GH_TOKEN takes precedence over GITHUB_TOKEN in gh, but unset ambient tokens
-  # explicitly so a stale GITHUB_TOKEN on the device can never hijack the session.
-  env -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN \
-    GH_TOKEN="$VL_TOKEN" gh "$@"
-}
-
-# Runs `gh codespace ssh` attached directly to the controlling terminal.
-# MODE: interactive | command (command string in $2)
-vl_ssh_exec_raw() {
-  local name="$1" mode="${2:-interactive}" cmd="${3-}" rc=0
-  if ! vl_have gh; then
-    vl_notify ERROR "GitHub CLI ('gh') is required for Codespaces SSH. Install: pkg install gh"
-    return 127
-  fi
-  mkdir -p "$HOME/.ssh" 2>/dev/null || true
-  chmod 700 "$HOME/.ssh" 2>/dev/null || true
-
-  vl_state_merge "$(jq -nc --arg n "$name" \
-    '{connection_status: "CONNECTING", last_session_codespace: $n}')" || true
-
-  printf '\n'
-  vl_panel_begin "SECURE SHELL UPLINK" "$mode"
-  vl_kv "TARGET" "$name"
-  if [[ "$mode" == "interactive" ]]; then
-    vl_panel_line "${C_OK}Interactive TTY attached.${C_PANEL} Type ${C_BRIGHT}exit${C_PANEL} or Ctrl+D to return to VOIDLINK."
-  else
-    vl_panel_line "${C_EMBER}Executing remote command via login shell...${C_PANEL}"
-  fi
-  vl_panel_end
-  printf '\n'
-
-  VL_CHILD_RUNNING=1
-  trap ':' INT QUIT
-
-  local ssh_opts=(-o ServerAliveInterval=30 -o ServerAliveCountMax=3)
-  if [[ "$mode" == "command" ]]; then
-    # Feed command via stdin to `bash -s` on the remote host: zero local eval and
-    # no shell-quoting corruption across gh -> ssh -> remote shell boundaries.
-    local script_file="$VL_RUNTIME_DIR/remote_cmd.sh"
-    if ! vl_atomic_write_str "$script_file" "$cmd"$'\n'; then
-      VL_CHILD_RUNNING=0
-      vl_install_traps
-      vl_notify ERROR "Could not stage remote command script."
-      return 1
-    fi
-    vl_gh_exec codespace ssh -c "$name" -- "${ssh_opts[@]}" bash -s < "$script_file" || rc=$?
-    rm -f "$script_file"
-  else
-    if vl_has_tty; then
-      vl_gh_exec codespace ssh -c "$name" -- "${ssh_opts[@]}" < /dev/tty > /dev/tty 2>&1 || rc=$?
-    else
-      vl_gh_exec codespace ssh -c "$name" -- "${ssh_opts[@]}" || rc=$?
-    fi
-  fi
-
-  VL_CHILD_RUNNING=0
-  vl_install_traps
-  stty sane < /dev/tty >/dev/null 2>&1 || true
-
-  local status="IDLE"
-  (( rc != 0 )) && status="DEGRADED (SSH exit $rc)"
-  vl_state_merge "$(jq -nc --arg st "$status" --argjson rc "$rc" --arg now "$(vl_iso8601)" \
-    '{connection_status: $st, last_session_exit: $rc, last_session_at: $now}')" || true
-  vl_log INFO "SSH session target=$name mode=$mode exit=$rc"
-
-  printf '\n'
-  if (( rc == 0 )); then
-    vl_notify OK "Remote session on '$name' completed (exit 0). Returning to dashboard."
-  else
-    vl_notify WARN "Remote session on '$name' ended with exit code $rc."
-    if (( rc == 255 )); then
-      printf '  %b255 indicates an SSH transport/tunnel drop (network change or Codespace still waking).%b\n' "$C_MUTED" "$C_RESET"
-    fi
-  fi
-  return "$rc"
-}
-
-# Retry wrapper for SSH transport drops.
-# vl_ssh_with_retry NAME MODE MAX_ATTEMPTS [COMMAND]
-vl_ssh_with_retry() {
-  local name="$1" mode="$2" max_attempts="$3" cmd="${4-}"
-  VL_TARGET="$name"
-  local attempt=1 rc=0 delay
-  while (( attempt <= max_attempts )); do
-    if (( attempt > 1 )); then
-      vl_state_set_str connection_status "RECONNECTING ($attempt/$max_attempts)" || true
-      vl_notify INFO "Reconnect attempt $attempt/$max_attempts to '$name'..."
-    fi
-    vl_ssh_exec_raw "$name" "$mode" "$cmd"
-    rc=$?
-    if (( rc == 0 )); then
-      return 0
-    fi
-    # Only transport drops (255) are auto-retried. Non-zero remote command exit
-    # codes (1, 2, 127...) are real command results and must be shown as-is.
-    if (( rc != 255 )) || [[ "$mode" == "command" ]]; then
-      return "$rc"
-    fi
-    if (( attempt < max_attempts )); then
-      delay=$(( 2 ** attempt ))
-      if ! vl_confirm "SSH transport dropped (exit 255). Retry in ${delay}s?" "yes"; then
-        return "$rc"
-      fi
-      sleep "$delay" 2>/dev/null || return 130
-      # Ensure VM is still Available before dialing again.
-      if vl_cs_get_live "$name"; then
-        local st
-        st="$(jq -r '.state // "Unknown"' <<< "$VL_LIVE_CS_JSON")"
-        if [[ "$st" != "Available" ]]; then
-          vl_cs_start || return 1
-        fi
-      fi
-    fi
-    attempt=$(( attempt + 1 ))
-  done
-  vl_notify ERROR "Could not establish SSH to '$name' after $max_attempts attempts (last exit $rc)."
-  return "$rc"
-}
-
-# Menu [1] — Connect to Codespace (auto-start + interactive shell).
-vl_cs_connect() {
-  vl_cs_ensure_selected || return 1
-  local name="$VL_TARGET"
-  if ! vl_cs_start; then
-    vl_notify ERROR "Cannot connect: '$name' did not reach Available state."
-    vl_pause
-    return 1
-  fi
-  if vl_ssh_with_retry "$name" interactive "${VOIDLINK_SSH_RETRIES:-3}"; then
-    vl_pause
-    return 0
-  else
-    local rc=$?
-    vl_pause
-    return "$rc"
-  fi
-}
-
-# Menu [8] — Open remote terminal / run remote command.
-vl_cs_terminal() {
-  vl_cs_ensure_selected || return 1
-  local name="$VL_TARGET"
-  vl_spinner_start "Checking state of '$name'"
-  if ! vl_cs_get_live "$name"; then
-    vl_spinner_stop ""
-    vl_pause
-    return 1
-  fi
+# Ensures target is running AND tunnel endpoint is ready (never creates duplicates).
+vl_cs_ensure_ready_for_ssh() {
+  local name="$1"
+  vl_spinner_start "Checking live state of '$name'"
+  local rc=0
+  vl_cs_get_live "$name" || rc=$?
   vl_spinner_stop ""
+  if (( rc != 0 )); then
+    return 1
+  fi
   local st
   st="$(jq -r '.state // "Unknown"' <<< "$VL_LIVE_CS_JSON")"
   if [[ "$st" != "Available" ]]; then
-    if vl_confirm "'$name' is currently ${st}. Start it now?" "yes"; then
-      vl_cs_start || { vl_pause; return 1; }
-    else
-      vl_notify INFO "Remote terminal cancelled (target is ${st})."
-      return 1
-    fi
+    vl_notify INFO "Target '$name' is ${st}. Starting existing Codespace (no duplicate will be created)..."
+    vl_cs_start plain "$name" || return 1
   fi
+  # Tunnel credential gating + live sshd probe are performed once by vl_ssh_preflight.
+  return 0
+}
 
+# Menu [1] — Connect to Codespace (start if stopped -> tunnel gate -> verified SSH probe -> full TTY).
+vl_cs_connect() {
+  vl_cs_ensure_selected || return 1
+  local name="$VL_TARGET" rc=0
+  if ! vl_cs_ensure_ready_for_ssh "$name"; then
+    vl_notify ERROR "Cannot connect: '$name' is not ready for SSH."
+    vl_pause
+    return 1
+  fi
+  vl_ssh_with_retry "$name" interactive "${VOIDLINK_SSH_RETRIES:-3}" || rc=$?
+  vl_pause
+  return "$rc"
+}
+
+# Menu [8] — Remote terminal & operations hub.
+# [1]/[2] keep their original positions for muscle memory & automation compatibility.
+vl_cs_terminal() {
+  vl_cs_ensure_selected || return 1
+  local name="$VL_TARGET"
   while true; do
-    vl_panel_begin "REMOTE TERMINAL" "$name"
-    vl_panel_line "  ${C_CRIMSON}${C_BOLD}[1]${C_PANEL} Interactive remote shell (full TTY)"
+    vl_panel_begin "REMOTE TERMINAL & OPS" "$(vl_truncate "$name" 38)"
+    vl_kv "LINK" "$(vl_state_get connection_status "IDLE")"
+    vl_kv "SSH" "$(vl_state_get ssh_health "UNTESTED")"
+    vl_panel_line "  ${C_CRIMSON}${C_BOLD}[1]${C_PANEL} Interactive remote shell (verified preflight, full -tt TTY)"
     vl_panel_line "  ${C_CRIMSON}${C_BOLD}[2]${C_PANEL} Run a single remote command"
+    vl_panel_line "  ${C_CRIMSON}${C_BOLD}[3]${C_PANEL} Remote identity check (whoami / hostname / pwd / uname / ls)"
+    vl_panel_line "  ${C_CRIMSON}${C_BOLD}[4]${C_PANEL} Persistence & Git sync (status / commit+push / ff-pull)"
+    vl_panel_line "  ${C_CRIMSON}${C_BOLD}[5]${C_PANEL} File transfer (upload / download via gh codespace cp)"
+    vl_panel_line "  ${C_CRIMSON}${C_BOLD}[6]${C_PANEL} SSH diagnostics & container sshd repair"
+    vl_panel_line "  ${C_CRIMSON}${C_BOLD}[7]${C_PANEL} Clear local link state (does NOT stop remote VM)"
     vl_panel_line "  ${C_MUTED}[0]${C_PANEL} Back to dashboard"
     vl_panel_end
-    local choice="" cmd=""
+    local choice="" cmd="" rc=0 rc_color=""
     vl_read_line "  ${C_CRIMSON}TERMINAL${C_RESET} ${G_PTR} " choice || return 0
     case "${choice//[$' \t\r']/}" in
       1)
-        vl_ssh_with_retry "$name" interactive "${VOIDLINK_SSH_RETRIES:-2}" || true
+        if vl_cs_ensure_ready_for_ssh "$name"; then
+          vl_ssh_with_retry "$name" interactive "${VOIDLINK_SSH_RETRIES:-2}" || true
+        fi
         vl_pause
         return 0
         ;;
@@ -964,30 +973,63 @@ vl_cs_terminal() {
           vl_notify ERROR "Command too long (${#cmd} > 4096 chars)."
           continue
         fi
-        local rc=0 rc_color="$C_OK"
-        vl_ssh_exec_raw "$name" command "$cmd" || rc=$?
-        (( rc != 0 )) && rc_color="$C_CRIMSON"
-        printf '  %bRemote command exit code:%b %b%d%b\n' "$C_MUTED" "$C_RESET" "$rc_color" "$rc" "$C_RESET"
+        if vl_cs_ensure_ready_for_ssh "$name" && vl_ssh_preflight "$name"; then
+          rc=0
+          vl_ssh_exec_raw "$name" command "$cmd" || rc=$?
+          rc_color="$C_OK"
+          (( rc != 0 )) && rc_color="$C_CRIMSON"
+          printf '  %bRemote command exit code:%b %b%d%b\n' "$C_MUTED" "$C_RESET" "$rc_color" "$rc" "$C_RESET"
+        else
+          rc=1
+        fi
         vl_pause
         return "$rc"
         ;;
+      3)
+        if vl_cs_ensure_ready_for_ssh "$name"; then
+          vl_remote_identity_check "$name" || true
+        fi
+        vl_pause
+        return 0
+        ;;
+      4)
+        if vl_cs_ensure_ready_for_ssh "$name"; then
+          vl_remote_git_sync "$name" || true
+        fi
+        return 0
+        ;;
+      5)
+        if vl_cs_ensure_ready_for_ssh "$name"; then
+          vl_remote_file_transfer "$name" || true
+        fi
+        return 0
+        ;;
+      6)
+        vl_ssh_diagnostics_menu "$name"
+        return 0
+        ;;
+      7)
+        vl_ssh_disconnect_local
+        vl_pause
+        return 0
+        ;;
       0|"") return 0 ;;
       *)
-        vl_notify WARN "Invalid terminal option '${choice:0:16}'. Choose 0, 1, or 2."
+        vl_notify WARN "Invalid terminal option '${choice:0:16}'. Choose 0-7."
         sleep 1
         ;;
     esac
   done
 }
 
-# Menu [9] — Reconnect to existing Codespace (last session preferred).
+# Menu [9] — Reconnect to existing Codespace (last session preferred; never provisions a duplicate).
 vl_cs_reconnect() {
   vl_require_live_auth || { vl_pause; return 1; }
   local last name
   last="$(vl_state_get last_session_codespace "")"
   name="${last:-$(vl_state_get selected_codespace "")}"
   if [[ -z "$name" ]]; then
-    vl_notify INFO "No previous session or selected target — choose a Codespace first."
+    vl_notify INFO "No previous session or selected target — choose an existing Codespace first."
     vl_cs_select || return 1
     name="$(vl_state_get selected_codespace "")"
   fi
@@ -997,12 +1039,11 @@ vl_cs_reconnect() {
   local last_exit last_at
   last_exit="$(vl_state_get last_session_exit "none")"
   last_at="$(vl_state_get last_session_at "never")"
-  vl_notify INFO "Reconnecting to '$name' (last session: ${last_at}, exit: ${last_exit})."
+  vl_state_set_str connection_status "RECONNECTING" || true
+  vl_notify INFO "Reconnecting to existing '$name' (last session: ${last_at}, exit: ${last_exit})."
 
-  local start_rc=0
-  vl_cs_start || start_rc=$?
-  if (( start_rc != 0 )); then
-    vl_notify ERROR "Reconnect aborted: '$name' could not reach Available state."
+  if ! vl_cs_ensure_ready_for_ssh "$name"; then
+    vl_notify ERROR "Reconnect aborted: '$name' could not reach tunnel-ready state."
     vl_pause
     return 1
   fi

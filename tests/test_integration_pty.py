@@ -189,6 +189,7 @@ PrintMotd no
 LogLevel VERBOSE
 AcceptEnv LANG LC_*
 Subsystem sftp /usr/lib/openssh/sftp-server
+SetEnv GITHUB_WORKSPACE={work / 'remote_ws'} CODESPACES=true CODESPACE_NAME=sim-voidlink-remote-vm HISTFILE=/dev/null
 """)
     log = ssh_dir / "sshd.log"
     log.touch(mode=0o600)
@@ -208,12 +209,29 @@ Subsystem sftp /usr/lib/openssh/sftp-server
             )
             last_err = out.stderr
             if out.returncode == 0 and "SSHD_READY" in out.stdout:
+                setup_remote_workspace(work)
                 return port, key, known, user
         except subprocess.TimeoutExpired:
             pass
         time.sleep(0.2)
     log_txt = subprocess.run(["sudo", "-n", "cat", str(log)], capture_output=True, text=True).stdout
     raise RuntimeError(f"Real sshd failed readiness check:\nclient_err={last_err}\n{log_txt}")
+
+
+def setup_remote_workspace(work: Path):
+    """Real local bare origin + working clone owned by the sshd login user (cleaned up with work)."""
+    origin = work / "remote_origin.git"
+    ws = work / "remote_ws"
+    env = dict(os.environ, GIT_AUTHOR_NAME="VOIDLINK Test", GIT_AUTHOR_EMAIL="test@voidlink.local",
+               GIT_COMMITTER_NAME="VOIDLINK Test", GIT_COMMITTER_EMAIL="test@voidlink.local")
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
+    subprocess.run(["git", "init", "-b", "main", str(ws)], check=True, capture_output=True)
+    (ws / "README.md").write_text("# remote workspace\n")
+    subprocess.run(["git", "-C", str(ws), "add", "README.md"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(ws), "commit", "-m", "init"], check=True, capture_output=True, env=env)
+    subprocess.run(["git", "-C", str(ws), "remote", "add", "origin", str(origin)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(ws), "push", "-u", "origin", "main"], check=True, capture_output=True)
+    (ws / "sshd_marker.txt").write_text("REMOTE_CONTAINER_FILE_V1\n")
 
 
 class Session:
@@ -402,7 +420,7 @@ def scenario_native_portrait(harness: Path, env: dict[str, str], api_port: int, 
     # [01] Connect -> real interactive SSH
     try:
         m = s.cmd(b"1\r")
-        s.wait_text("Interactive TTY attached", m, timeout=15)
+        s.wait_text("Full TTY (-tt) opening", m, timeout=20)
         time.sleep(0.8)
         m2 = s.cmd(b"echo REMOTE_MATH_$((6*7)); whoami\r")
         s.wait_text("REMOTE_MATH_42", m2, timeout=10)
@@ -441,8 +459,8 @@ def scenario_native_portrait(harness: Path, env: dict[str, str], api_port: int, 
     # [09] Reconnect to last session
     try:
         m = s.cmd(b"9\r")
-        s.wait_text("Reconnecting to 'psychic-space-barnacle-01'", m)
-        s.wait_text("Interactive TTY attached", m, timeout=15)
+        s.wait_text("Reconnecting to existing 'psychic-space-barnacle-01'", m)
+        s.wait_text("Full TTY (-tt) opening", m, timeout=20)
         time.sleep(0.7)
         m2 = s.cmd(b"echo RECONNECT_SESSION_OK\r")
         s.wait_text("RECONNECT_SESSION_OK", m2, timeout=10)
@@ -480,6 +498,8 @@ def scenario_native_portrait(harness: Path, env: dict[str, str], api_port: int, 
         m = s.cmd(b"1\r")
         s.wait_text("SELECT REPOSITORY", m)
         m = s.cmd(b"1\r")
+        s.wait_text("EXISTING CODESPACES", m)
+        m = s.cmd(b"2\r")
         s.wait_text("STEP 2: MACHINE SKU", m)
         m = s.cmd(b"2\r")
         s.wait_text("Branch / ref:", m)
@@ -490,6 +510,8 @@ def scenario_native_portrait(harness: Path, env: dict[str, str], api_port: int, 
         m = s.cmd(b"\r")
         s.wait_text("Location", m)
         m = s.cmd(b"\r")
+        s.wait_text("SSH SERVER WARNING", m)
+        m = s.cmd(b"n\r")
         s.wait_text("CONFIRM PROVISIONING", m)
         return s.cmd(confirm_word.encode() + b"\r")
 
@@ -578,17 +600,17 @@ def scenario_native_portrait(harness: Path, env: dict[str, str], api_port: int, 
     try:
         drop = harness / "drop_once.flag"
         drop.write_text("1")
-        drop_env = dict(full_env, VL_TEST_SSH_DROP_FILE=str(drop))
+        drop_env = dict(full_env, VL_TEST_SSH_DROP_FILE=str(drop), VL_TEST_SSH_DROP_MODE="interactive")
         http_json(api_port, "/_test/configure", {"set_state": {"upgraded-voidlink-created-01": "Available"}})
         c4, p4 = spawn_pty(["voidlink", "--no-dialog"], drop_env, rows=24, cols=50)
         s4 = Session(c4, p4)
         s4.wait_dashboard((-1, 0))
         calls_before = len((harness / "gh_ssh_calls.log").read_text().strip().splitlines())
         m = s4.cmd(b"9\r")
-        s4.wait_text("SSH transport dropped (exit 255). Retry", m, timeout=15)
+        s4.wait_text("SSH transport dropped. Reconnect in", m, timeout=20)
         m2 = s4.cmd(b"y\r")
         s4.wait_text("Reconnect attempt 2/3", m2, timeout=10)
-        s4.wait_text("Interactive TTY attached", m2, timeout=10)
+        s4.wait_text("Full TTY (-tt) opening", m2, timeout=20)
         time.sleep(0.7)
         m3 = s4.cmd(b"echo AFTER_DROP_RETRY_OK\r")
         s4.wait_text("AFTER_DROP_RETRY_OK", m3, timeout=10)
@@ -598,8 +620,8 @@ def scenario_native_portrait(harness: Path, env: dict[str, str], api_port: int, 
         calls_after = len((harness / "gh_ssh_calls.log").read_text().strip().splitlines())
         s4.finish("12\r")
         ALL_RAW.extend(p4.raw)
-        record(calls_after == calls_before + 2 and not drop.exists(),
-               "Reconnect after SSH 255 transport drop retries (2 attempts) and executes remote shell")
+        record(calls_after == calls_before + 4 and not drop.exists(),
+               "Mid-session SSH 255 drop: preflight verified before attach, then re-probed & re-attached on retry (4 gh calls)")
     except AssertionError as exc:
         record(False, "Reconnect retry after transport drop", str(exc))
         c4.close(force=True)
@@ -686,7 +708,7 @@ def scenario_dialog_and_shots(harness: Path, env: dict[str, str], api_port: int,
         http_json(api_port, "/_test/configure", {"set_state": {"psychic-space-barnacle-01": "Available"}})
         c2, p2 = spawn_pty(["voidlink"], d_env, rows=40, cols=100)
         s2 = Session(c2, p2)
-        s2.wait_dashboard((-1, 0), must=("INVENTORY & TELEMETRY", "SYNC", "@termux-tester"))
+        s2.wait_dashboard((-1, 0), must=("VOIDLINK", "UPLINK STATUS", "TARGET MACHINE", "SSH & PERSISTENCE", "MAIN OPERATIONS", "@termux-tester"))
         p2.save_png(str(shots / "dashboard_desktop_100x40.png"))
         m = s2.cmd(b"7\r")
         s2.wait_text("2 vCPU / 8 GiB", m, timeout=10)
@@ -696,10 +718,315 @@ def scenario_dialog_and_shots(harness: Path, env: dict[str, str], api_port: int,
         rc2 = s2.finish("12\r")
         ALL_RAW.extend(p2.raw)
         record(rc2 == 0, "Desktop 100x40 full cyberpunk layout + telemetry screens rendered and captured")
+
+        for rows, cols, fname, must in [
+            (32, 90, "dashboard_landscape_90x32.png", ("UPLINK STATUS", "SSH & PERSISTENCE", "TARGET MACHINE", "MAIN OPERATIONS")),
+            (50, 100, "dashboard_desktop_100x50_list.png", ("INVENTORY & TELEMETRY", "MACHINE CONTROL", "TARGET MACHINE", "SSH & PERSISTENCE")),
+            (16, 50, "dashboard_keyboard_50x16.png", ("UPLINK STATUS", "VOIDLINK ::")),
+        ]:
+            cr, pr = spawn_pty(["voidlink", "--no-dialog"], d_env, rows=rows, cols=cols)
+            sr = Session(cr, pr)
+            sr.wait_dashboard((-1, 0), must=must)
+            pr.save_png(str(shots / fname))
+            sr.finish("12\r")
+            ALL_RAW.extend(pr.raw)
+        record(True, "Responsive 90x32 four-card landscape & 50x16 soft-keyboard layouts render without clipping")
     except AssertionError as exc:
         record(False, "Desktop 100x40 layout & telemetry capture", str(exc))
         c2.close(force=True)
         ALL_RAW.extend(p2.raw)
+
+
+def scenario_ssh_depth(harness: Path, env: dict[str, str], api_port: int, shots: Path):
+    print("\n== Scenario C: verified SSH preflight, sshd-missing recovery, SIGWINCH resize, signals, Git & file ops ==", flush=True)
+    http_json(api_port, "/_test/reset", {})
+    c_env = dict(env)
+    c_env.update({
+        "VOIDLINK_API_BASE": f"http://127.0.0.1:{api_port}",
+        "VOIDLINK_POLL_INTERVAL": "0",
+        "VOIDLINK_ANIM": "0",
+        "VOIDLINK_NO_DIALOG": "1",
+        "VOIDLINK_SSH_RETRIES": "2",
+        "VOIDLINK_SSHD_RETRIES": "3",
+        "LC_ALL": "C.UTF-8",
+        "VOIDLINK_HOME": str(harness / "home_depth/.config/voidlink"),
+        "VOIDLINK_STATE_DIR": str(harness / "home_depth/.local/state/voidlink"),
+    })
+    Path(c_env["VOIDLINK_HOME"]).parent.mkdir(parents=True, exist_ok=True)
+    Path(c_env["VOIDLINK_STATE_DIR"]).parent.mkdir(parents=True, exist_ok=True)
+    state_file = Path(c_env["VOIDLINK_STATE_DIR"]) / "state.json"
+    ssh_log = harness / "gh_ssh_calls.log"
+    ssh_log.write_text("")
+    user = getpass.getuser()
+
+    # -- C1: Persistent sshd_missing -> honest failure (NO attached banner) -> export fix -> rebuild -> probe --
+    fail_flag = harness / "sshd_fail.flag"
+    fail_flag.write_text("always")
+    env_c1 = dict(c_env, VL_TEST_SSH_SSHD_FAIL_FILE=str(fail_flag))
+    c1, p1 = spawn_pty(["voidlink", "--no-dialog"], env_c1, rows=32, cols=90)
+    s1 = Session(c1, p1)
+    try:
+        s1.wait_text("GITHUB PAT", timeout=15)
+        m = s1.cmd(VALID_PAT + "\r")
+        s1.wait_text("GitHub confirmed identity: @termux-tester", m, timeout=15)
+        s1.pause_to_dashboard(m)
+        m = s1.cmd(b"2\r")
+        s1.wait_text("SELECT TARGET CODESPACE", m)
+        m = s1.cmd(b"2\r")
+        s1.wait_text("Target locked: fuzzy-cod-omega-02", m, timeout=8)
+        s1.wait_dashboard(m)
+
+        calls_before = len(ssh_log.read_text().strip().splitlines())
+        m = s1.cmd(b"1\r")
+        s1.wait_text("CONTAINER SSH REPAIR", m, timeout=30)
+        repair_slice = p1.clean[m[1]:]
+        assert "Full TTY (-tt) opening" not in repair_slice and "Interactive TTY attached" not in repair_slice
+        assert "Container SSH server failed to start on 'fuzzy-cod-omega-02'" in repair_slice
+        s1.wait_text("SSH FIX", m, timeout=5)
+        time.sleep(0.1)
+        p1.save_png(str(shots / "ssh_repair_menu_90x32.png"))
+        calls_failed = len(ssh_log.read_text().strip().splitlines()) - calls_before
+        assert calls_failed == 3, f"expected 3 failed probes, got {calls_failed}"
+
+        m2 = s1.cmd(b"2\r")
+        s1.wait_text("Wrote devcontainer SSH fix to", m2, timeout=10)
+        exported = Path(env["HOME"]) / "voidlink-ssh-fix" / "termux-tester_beta-lab-with-long-name" / ".devcontainer"
+        assert (exported / "devcontainer.json").is_file() and (exported / "ensure-sshd.sh").is_file()
+        fix_json = json.loads((exported / "devcontainer.json").read_text())
+        assert "ghcr.io/devcontainers/features/sshd:1" in fix_json["features"]
+        s1.wait_text("Press Enter to continue", m2, timeout=5)
+        m3 = s1.cmd(b"\r")
+        s1.wait_text("CONTAINER SSH REPAIR", m3, timeout=5)
+
+        m4 = s1.cmd(b"4\r")
+        s1.wait_text("CONFIRM CONTAINER REBUILD", m4, timeout=5)
+        m5 = s1.cmd(b"REBUILD\r")
+        s1.wait_text("Full TTY (-tt) opening", m5, timeout=25)
+        time.sleep(0.6)
+        m6 = s1.cmd(b"echo POST_REBUILD_SHELL_OK\r")
+        s1.wait_text("POST_REBUILD_SHELL_OK", m6, timeout=10)
+        m7 = s1.cmd(b"exit\r")
+        s1.wait_text("completed (exit 0)", m7, timeout=10)
+        s1.pause_to_dashboard(m7)
+        st = json.loads(state_file.read_text())
+        record(st["ssh_health"] == "HEALTHY" and not fail_flag.exists(),
+               "Persistent sshd_missing: zero premature TTY banners (3 failed probes), exported sshd:1 fix, rebuild + re-probe HEALTHY")
+    except (AssertionError, KeyError, ValueError) as exc:
+        record(False, "Persistent sshd_missing repair & rebuild flow", str(exc))
+        c1.close(force=True)
+        ALL_RAW.extend(p1.raw)
+        fail_flag.unlink(missing_ok=True)
+        return
+    try:
+        s1.finish("12\r")
+    except AssertionError:
+        c1.close(force=True)
+    ALL_RAW.extend(p1.raw)
+
+    # -- C2: Transient sshd_missing -> auto-retry -> real TTY resize / signals / identity / git / cp --
+    fail_flag.write_text("2")
+    env_c2 = dict(c_env, VL_TEST_SSH_SSHD_FAIL_FILE=str(fail_flag))
+    c2, p2 = spawn_pty(["voidlink", "--no-dialog"], env_c2, rows=32, cols=90)
+    s2 = Session(c2, p2)
+    try:
+        s2.wait_dashboard((-1, 0), must=("fuzzy-cod-omega-02", "SSH & PERSISTENCE"))
+        calls_before = len(ssh_log.read_text().strip().splitlines())
+        m = s2.cmd(b"1\r")
+        s2.wait_text("Full TTY (-tt) opening", m, timeout=30)
+        pre_attach = p2.clean[m[1]:]
+        assert pre_attach.count("Verifying container sshd") >= 1
+        assert "Remote SSH not ready yet (sshd_missing). Retrying in" in pre_attach
+        deadline = time.time() + 8
+        while time.time() < deadline:
+            calls = ssh_log.read_text().strip().splitlines()[calls_before:]
+            if any("cmd=bash -s" not in ln for ln in calls):
+                break
+            pump(c2, 0.05)
+        probe_calls = [ln for ln in calls if "cmd=bash -s" in ln]
+        tty_calls = [ln for ln in calls if "cmd=<interactive>" in ln or ("-tt" in ln and "cmd=bash -s" not in ln)]
+        assert len(probe_calls) == 3, f"expected 2 failed probes + 1 ok probe, got {calls}"
+        assert len(tty_calls) == 1 and "-tt" in tty_calls[0], f"interactive call missing -tt: {tty_calls}"
+        record(True, "Transient sshd_missing (x2): preflight retries real probe BEFORE printing SECURE SHELL UPLINK; interactive uses -tt")
+
+        time.sleep(0.6)
+        # Identity & exact required remote commands
+        m2 = s2.cmd(b"printf 'SZ_BEFORE='; stty size; whoami; hostname; pwd; uname -a; ls -la \"$GITHUB_WORKSPACE\"\r")
+        s2.wait_text("SZ_BEFORE=32 90", m2, timeout=10)
+        s2.wait_text("sshd_marker.txt", m2, timeout=8)
+        id_slice = p2.clean[m2[1]:]
+        record("Linux" in id_slice and user in id_slice,
+               "Remote shell runs whoami/hostname/pwd/uname -a/ls -la on remote endpoint")
+
+        # Real SIGWINCH propagation through gh -> ssh -> remote sshd
+        c2.setwinsize(36, 100)
+        time.sleep(0.6)
+        m3 = s2.cmd(b"printf 'SZ_AFTER='; stty size\r")
+        s2.wait_text("SZ_AFTER=36 100", m3, timeout=10)
+        c2.setwinsize(32, 90)
+        time.sleep(0.5)
+        m3b = s2.cmd(b"printf 'SZ_RESTORE='; stty size\r")
+        s2.wait_text("SZ_RESTORE=32 90", m3b, timeout=10)
+        record(True, "Live PTY resize (SIGWINCH) propagates to remote sshd: 32x90 -> 36x100 -> 32x90")
+
+        # Ctrl+C interrupts remote foreground job (exit 130); background process survives shell return
+        m4 = s2.cmd(b"sleep 30\r")
+        time.sleep(0.4)
+        m4b = s2.cmd(b"\x03")
+        m4c = s2.cmd(b"echo INT_STATUS=$?\r")
+        s2.wait_text("INT_STATUS=130", m4c, timeout=8)
+        m5 = s2.cmd(b"(sleep 1; echo BG_JOB_FINISHED > \"$GITHUB_WORKSPACE/bg.txt\") >/dev/null 2>&1 &\r")
+        s2.cmd(b"echo BG_LAUNCHED\r")
+        s2.wait_text("BG_LAUNCHED", m5, timeout=8)
+        time.sleep(1.5)
+        m6 = s2.cmd(b"cat \"$GITHUB_WORKSPACE/bg.txt\"\r")
+        s2.wait_text("BG_JOB_FINISHED", m6, timeout=8)
+        record(True, "Ctrl+C interrupts remote sleep (status 130); detached background job completes on remote")
+
+        # Create a remote file to retrieve later
+        m7 = s2.cmd(b"printf 'VOIDLINK_PERSIST_PROOF_7731\\n' > \"$GITHUB_WORKSPACE/persist_proof.txt\"; git -C \"$GITHUB_WORKSPACE\" add persist_proof.txt\r")
+        s2.cmd(b"echo FILE_STAGED\r")
+        s2.wait_text("FILE_STAGED", m7, timeout=8)
+
+        # Ctrl+D returns cleanly to dashboard
+        m8 = s2.cmd(b"\x04")
+        s2.wait_text("completed (exit 0). Returning to dashboard", m8, timeout=10)
+        s2.pause_to_dashboard(m8, must=("HEALTHY",))
+        time.sleep(0.15)
+        p2.save_png(str(shots / "dashboard_connected_90x32.png"))
+        record(True, "Ctrl+D closes remote TTY with exit 0; dashboard shows verified SSH HEALTHY + remote endpoint")
+    except AssertionError as exc:
+        record(False, "Interactive TTY depth checks (resize/signals/jobs)", str(exc))
+        c2.close(force=True)
+        ALL_RAW.extend(p2.raw)
+        fail_flag.unlink(missing_ok=True)
+        return
+
+    # Menu 8 submenus: [3] identity check, [4] Git commit+push + ff-pull, [5] cp download/upload, [6] theme, [7] local disconnect
+    try:
+        m = s2.cmd(b"8\r")
+        s2.wait_text("REMOTE TERMINAL & OPS", m, timeout=8)
+        m = s2.cmd(b"3\r")
+        s2.wait_text("=== REMOTE CODESPACE IDENTITY ===", m, timeout=25)
+        s2.wait_text("CODESPACE_NAME    : sim-voidlink-remote-vm", m, timeout=10)
+        s2.pause_to_dashboard(m)
+        record(True, "[08->3] Remote identity check prints whoami/hostname/pwd/uname -a/ls -la + CODESPACES env from remote")
+
+        # [08->4] Git sync: status -> commit & push -> remote second clone commit -> ff-only pull
+        m = s2.cmd(b"8\r")
+        s2.wait_text("REMOTE TERMINAL & OPS", m, timeout=8)
+        m = s2.cmd(b"4\r")
+        s2.wait_text("=== REMOTE GIT SYNC:", m, timeout=25)
+        s2.wait_text("PERSISTENCE & GIT SYNC", m, timeout=10)
+        m2 = s2.cmd(b"1\r")
+        s2.wait_text("Commit message:", m2, timeout=8)
+        m3 = s2.cmd(b"test: persist proof from VOIDLINK\r")
+        s2.wait_text("[y/N]:", m3, timeout=8)
+        m4 = s2.cmd(b"y\r")
+        s2.wait_text("Remote workspace committed & pushed", m4, timeout=25)
+        s2.wait_text("Press Enter to continue", m4, timeout=8)
+        s2.cmd(b"\r")
+        s2.wait_text("PERSISTENCE & GIT SYNC", timeout=10)
+        s2.cmd(b"0\r")
+        s2.wait_dashboard(timeout=10)
+
+        work_dir = harness.parent
+        origin = work_dir / "remote_origin.git"
+        other = work_dir / "other_clone"
+        env_git = dict(os.environ, GIT_AUTHOR_NAME="Peer", GIT_AUTHOR_EMAIL="peer@voidlink.local",
+                       GIT_COMMITTER_NAME="Peer", GIT_COMMITTER_EMAIL="peer@voidlink.local")
+        subprocess.run(["git", "clone", str(origin), str(other)], check=True, capture_output=True)
+        assert (other / "persist_proof.txt").read_text().strip() == "VOIDLINK_PERSIST_PROOF_7731"
+        (other / "peer_update.txt").write_text("from-peer\n")
+        subprocess.run(["git", "-C", str(other), "add", "peer_update.txt"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(other), "commit", "-m", "peer update"], check=True, capture_output=True, env=env_git)
+        subprocess.run(["git", "-C", str(other), "push"], check=True, capture_output=True)
+
+        m = s2.cmd(b"8\r")
+        s2.wait_text("REMOTE TERMINAL & OPS", m, timeout=8)
+        m = s2.cmd(b"4\r")
+        s2.wait_text("PERSISTENCE & GIT SYNC", m, timeout=25)
+        m2 = s2.cmd(b"2\r")
+        s2.wait_text("[y/N]:", m2, timeout=8)
+        m3 = s2.cmd(b"y\r")
+        s2.wait_text("Press Enter to continue", m3, timeout=25)
+        s2.cmd(b"\r")
+        s2.wait_text("PERSISTENCE & GIT SYNC", timeout=10)
+        s2.cmd(b"0\r")
+        s2.wait_dashboard(timeout=10)
+        assert (work_dir / "remote_ws" / "peer_update.txt").read_text().strip() == "from-peer"
+        record(True, "[08->4] Remote Git sync: real commit+push landed in origin; peer commit pulled via --ff-only")
+
+        # [08->5] File transfer: download remote persist_proof.txt -> local harness HOME, then upload -> remote
+        dl_path = Path(env["HOME"]) / "downloaded_proof.txt"
+        up_local = Path(env["HOME"]) / "upload_from_termux.txt"
+        up_local.write_text("TERMUX_TO_CODESPACE_991\n")
+        remote_up = work_dir / "remote_ws" / "uploaded_from_termux.txt"
+
+        m = s2.cmd(b"8\r")
+        s2.wait_text("REMOTE TERMINAL & OPS", m, timeout=8)
+        m = s2.cmd(b"5\r")
+        s2.wait_text("FILE TRANSFER (gh codespace cp)", m, timeout=20)
+        m = s2.cmd(b"2\r")
+        s2.wait_text("Remote path on Codespace:", m, timeout=8)
+        m = s2.cmd(f"{work_dir}/remote_ws/persist_proof.txt\r")
+        s2.wait_text("Local Termux destination:", m, timeout=8)
+        m = s2.cmd(f"{dl_path}\r")
+        s2.wait_text("Recursive (-r)", m, timeout=8)
+        m = s2.cmd(b"n\r")
+        s2.wait_text("File transfer completed:", m, timeout=25)
+        s2.pause_to_dashboard(m)
+        assert dl_path.read_text().strip() == "VOIDLINK_PERSIST_PROOF_7731"
+
+        m = s2.cmd(b"8\r")
+        s2.wait_text("REMOTE TERMINAL & OPS", m, timeout=8)
+        m = s2.cmd(b"5\r")
+        s2.wait_text("FILE TRANSFER (gh codespace cp)", m, timeout=20)
+        m = s2.cmd(b"1\r")
+        s2.wait_text("Local Termux path:", m, timeout=8)
+        m = s2.cmd(f"{up_local}\r")
+        s2.wait_text("Remote destination", m, timeout=8)
+        m = s2.cmd(f"{remote_up}\r")
+        s2.wait_text("File transfer completed:", m, timeout=25)
+        s2.pause_to_dashboard(m)
+        assert remote_up.read_text().strip() == "TERMUX_TO_CODESPACE_991"
+        record(True, "[08->5] File transfer via real scp: remote->Termux download and Termux->remote upload byte-exact")
+
+        # [08->6->4] Termux colors theme (opt-in) and [08->7] local disconnect
+        colors_file = Path(env["HOME"]) / ".termux" / "colors.properties"
+        colors_file.parent.mkdir(parents=True, exist_ok=True)
+        colors_file.write_text("background=#111111\n")
+        m = s2.cmd(b"8\r")
+        s2.wait_text("REMOTE TERMINAL & OPS", m, timeout=8)
+        m = s2.cmd(b"6\r")
+        s2.wait_text("SSH DIAGNOSTICS & REPAIR", m, timeout=8)
+        m = s2.cmd(b"4\r")
+        s2.wait_text("[y/N]:", m, timeout=8)
+        m = s2.cmd(b"y\r")
+        s2.wait_text("Applied VOIDLINK obsidian palette", m, timeout=8)
+        s2.wait_text("Press Enter to continue", m, timeout=5)
+        m = s2.cmd(b"\r")
+        s2.wait_text("SSH DIAGNOSTICS & REPAIR", m, timeout=5)
+        m = s2.cmd(b"0\r")
+        s2.wait_dashboard(m, timeout=8)
+        assert "background=#07080a" in colors_file.read_text()
+        assert list(colors_file.parent.glob("colors.properties.bak.*"))
+
+        m = s2.cmd(b"8\r")
+        s2.wait_text("REMOTE TERMINAL & OPS", m, timeout=8)
+        m = s2.cmd(b"7\r")
+        s2.wait_text("Local SSH link state cleared", m, timeout=8)
+        s2.pause_to_dashboard(m, must=("DISCONNECTED (local)",))
+        st = json.loads(state_file.read_text())
+        remote_state = http_json(api_port, "/_test/state")["codespaces"]["fuzzy-cod-omega-02"]["state"]
+        record(st["connection_status"] == "DISCONNECTED (local)" and remote_state == "Available",
+               "[08->6/7] Termux theme backed up & applied; local link disconnect leaves remote VM Available")
+
+        s2.finish("12\r")
+    except (AssertionError, subprocess.CalledProcessError) as exc:
+        record(False, "Menu 8 identity / Git sync / file transfer / diagnostics", str(exc))
+        c2.close(force=True)
+    ALL_RAW.extend(p2.raw)
+    fail_flag.unlink(missing_ok=True)
 
 
 def main() -> int:
@@ -745,6 +1072,7 @@ def main() -> int:
                f"noexec_mount={env.get('VL_HARNESS_NOEXEC_MOUNT')}")
 
         scenario_native_portrait(harness, env, api_port, shots)
+        scenario_ssh_depth(harness, env, api_port, shots)
         scenario_dialog_and_shots(harness, env, api_port, shots)
 
         # Global secret-leak assertion across every byte ever read from every PTY.
