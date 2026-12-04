@@ -1,0 +1,266 @@
+#!/usr/bin/env bash
+# VOIDLINK — GitHub Codespaces remote operations terminal for Android Termux.
+# Entry point. install.sh rewrites this shebang to #!$PREFIX/bin/bash on Termux
+# because Android does not provide /usr/bin/env.
+
+# Prefer a UTF-8 locale so box-drawing widths and substring slicing are exact.
+case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+  *[Uu][Tt][Ff]* ) : ;;
+  *) { export LC_ALL=C.UTF-8; } 2>/dev/null || true ;;
+esac
+# If Bash cannot count multibyte characters in this locale, use ASCII borders
+# rather than risk misaligned panels on older/minimal Android environments.
+_vl_utf8_probe="é"
+if (( ${#_vl_utf8_probe} != 1 )); then
+  VOIDLINK_ASCII=1
+  export VOIDLINK_ASCII
+fi
+unset _vl_utf8_probe
+
+vl_resolve_self() {
+  local src="${BASH_SOURCE[0]}" dir
+  while [[ -L "$src" ]]; do
+    dir="$(cd -P "$(dirname "$src")" >/dev/null 2>&1 && pwd)"
+    src="$(readlink "$src")"
+    [[ "$src" != /* ]] && src="$dir/$src"
+  done
+  cd -P "$(dirname "$src")/.." >/dev/null 2>&1 && pwd
+}
+
+VOIDLINK_APP_DIR="${VOIDLINK_APP_DIR:-$(vl_resolve_self)}"
+VOIDLINK_LIB_DIR="${VOIDLINK_LIB_DIR:-$VOIDLINK_APP_DIR/lib}"
+
+if [[ ! -f "$VOIDLINK_LIB_DIR/core.sh" ]]; then
+  printf 'VOIDLINK: cannot locate library directory at %s\nReinstall with: bash install.sh\n' "$VOIDLINK_LIB_DIR" >&2
+  exit 78
+fi
+
+# shellcheck source=lib/core.sh
+source "$VOIDLINK_LIB_DIR/core.sh"
+# shellcheck source=lib/ui.sh
+source "$VOIDLINK_LIB_DIR/ui.sh"
+# shellcheck source=lib/api.sh
+source "$VOIDLINK_LIB_DIR/api.sh"
+# shellcheck source=lib/persist.sh
+source "$VOIDLINK_LIB_DIR/persist.sh"
+# shellcheck source=lib/auth.sh
+source "$VOIDLINK_LIB_DIR/auth.sh"
+# shellcheck source=lib/controller.sh
+source "$VOIDLINK_LIB_DIR/controller.sh"
+# shellcheck source=lib/dispatch.sh
+source "$VOIDLINK_LIB_DIR/dispatch.sh"
+
+vl_usage() {
+  cat <<EOF
+VOIDLINK v${VOIDLINK_VERSION} — GitHub Codespaces controller for Android Termux
+
+USAGE
+  voidlink                     Launch interactive cyberpunk dashboard
+  voidlink --self-check        Verify environment, dependencies & permissions
+  voidlink --status [--json]   Print current local auth/target/connection state
+  voidlink --status --live     Query GitHub API live (read-only) and print state
+  voidlink --auth-stdin        Read PAT from stdin, validate with GitHub, save (0600)
+  voidlink --disconnect --yes  Remove locally stored PAT & cached account state
+  voidlink --version           Print version
+
+UI FLAGS
+  --no-color                   Disable ANSI colors
+  --ascii                      Use ASCII borders instead of Unicode
+  --no-dialog                  Force built-in TUI instead of ncurses dialog popups
+
+ENVIRONMENT (advanced / automation)
+  VOIDLINK_HOME                Config directory (default: ~/.config/voidlink)
+  VOIDLINK_STATE_DIR           State directory (default: ~/.local/state/voidlink)
+  VOIDLINK_PAT                 Supply PAT via env without saving to disk by default
+  VOIDLINK_NO_PAUSE=1          Skip "Press Enter" pauses (automation)
+  VOIDLINK_ANIM=0              Disable background spinner animation
+EOF
+}
+
+vl_self_check() {
+  local ok=1 out_json="${1:-0}"
+  local dep_curl=0 dep_jq=0 dep_gh=0 dep_ssh=0 dep_dialog=0 termux=0 gh_ssh=0
+  vl_have curl && dep_curl=1 || ok=0
+  vl_have jq && dep_jq=1 || ok=0
+  vl_have gh && dep_gh=1 || ok=0
+  vl_have ssh && dep_ssh=1
+  vl_have dialog && dep_dialog=1
+  vl_is_termux && termux=1
+  if (( dep_gh )) && gh codespace ssh --help >/dev/null 2>&1; then gh_ssh=1; else ok=0; fi
+  (( BASH_VERSINFO[0] >= 4 )) || ok=0
+
+  local tok_mode="none" cred_mode="none"
+  [[ -e "$TOKEN_FILE" ]] && tok_mode="$(vl_perms "$TOKEN_FILE")"
+  [[ -d "$VOIDLINK_CRED_DIR" ]] && cred_mode="$(vl_perms "$VOIDLINK_CRED_DIR")"
+  if [[ "$tok_mode" != "none" && "$tok_mode" != "600" ]]; then ok=0; fi
+
+  if [[ "$out_json" == "1" ]]; then
+    jq -nc \
+      --arg version "$VOIDLINK_VERSION" \
+      --arg app_dir "$VOIDLINK_APP_DIR" \
+      --arg prefix "${PREFIX:-}" \
+      --argjson ok "$ok" --argjson termux "$termux" \
+      --argjson curl "$dep_curl" --argjson jq "$dep_jq" --argjson gh "$dep_gh" \
+      --argjson ssh "$dep_ssh" --argjson dialog "$dep_dialog" --argjson gh_codespace_ssh "$gh_ssh" \
+      --arg token_mode "$tok_mode" --arg cred_dir_mode "$cred_mode" \
+      '{ok: ($ok == 1), version: $version, app_dir: $app_dir, prefix: $prefix,
+        termux_detected: ($termux == 1),
+        dependencies: {curl: ($curl==1), jq: ($jq==1), gh: ($gh==1), openssh: ($ssh==1),
+                       dialog_optional: ($dialog==1), gh_codespace_ssh: ($gh_codespace_ssh==1)},
+        permissions: {token_mode: $token_mode, cred_dir_mode: $cred_dir_mode}}'
+  else
+    printf 'VOIDLINK self-check v%s\n' "$VOIDLINK_VERSION"
+    printf '  App dir          : %s\n' "$VOIDLINK_APP_DIR"
+    printf '  Termux detected  : %s (PREFIX=%s)\n' "$termux" "${PREFIX:-unset}"
+    printf '  curl / jq / gh   : %s / %s / %s\n' "$dep_curl" "$dep_jq" "$dep_gh"
+    printf '  openssh client   : %s\n' "$dep_ssh"
+    printf '  gh codespace ssh : %s\n' "$gh_ssh"
+    printf '  dialog (optional): %s (built-in TUI fallback always available)\n' "$dep_dialog"
+    printf '  cred dir / token : %s / %s\n' "$cred_mode" "$tok_mode"
+  fi
+  if (( ok == 1 )); then
+    [[ "$out_json" == "1" ]] || printf '  STATUS           : PASS\n'
+    return 0
+  fi
+  [[ "$out_json" == "1" ]] || printf '  STATUS           : FAIL\n' >&2
+  return 1
+}
+
+vl_status_report() {
+  local as_json=0 live=0 flag
+  for flag in "$@"; do
+    case "$flag" in
+      --json) as_json=1 ;;
+      --live) live=1 ;;
+    esac
+  done
+  vl_auth_load_meta || true
+  if (( live )); then
+    if vl_auth_load_token; then
+      vl_auth_validate "$VL_TOKEN" >/dev/null 2>&1 || true
+      vl_cs_refresh quiet || true
+    fi
+  fi
+  local sel conn total running stopped
+  sel="$(vl_state_get selected_codespace "")"
+  conn="$(vl_state_get connection_status "IDLE")"
+  total="$(jq -r '.total_count // 0' <<< "$VL_CACHE_JSON")"
+  running="$(jq -r '.running // 0' <<< "$VL_CACHE_JSON")"
+  stopped="$(jq -r '.stopped // 0' <<< "$VL_CACHE_JSON")"
+  local live_json="false"
+  (( live )) && live_json="true"
+  if (( as_json )); then
+    jq -nc --arg auth "$VL_AUTH_STATUS" --arg user "$VL_USER_LOGIN" \
+      --arg cs_access "$VL_CS_ACCESS" --arg expires "$VL_TOKEN_EXPIRES" \
+      --arg validated_at "$VL_VALIDATED_AT" --argjson live_check "$live_json" \
+      --arg selected "$sel" --arg connection "$conn" \
+      --argjson total "$total" --argjson running "$running" --argjson stopped "$stopped" \
+      '{auth_status: $auth, live_check: $live_check, validated_at: $validated_at,
+        github_user: $user, codespace_access: $cs_access,
+        token_expires: $expires, selected_codespace: $selected, connection: $connection,
+        counts: {total: $total, running: $running, stopped: $stopped}}'
+  else
+    local src="saved metadata"
+    (( live )) && src="live GitHub API"
+    printf 'Auth status : %s (%s)\n' "$VL_AUTH_STATUS" "$src"
+    printf 'GitHub user : %s\n' "${VL_USER_LOGIN:-none}"
+    printf 'CS access   : %s\n' "$VL_CS_ACCESS"
+    printf 'Expires     : %s\n' "${VL_TOKEN_EXPIRES:-unknown}"
+    printf 'Selected    : %s\n' "${sel:-none}"
+    printf 'Connection  : %s\n' "$conn"
+    printf 'Codespaces  : total=%s running=%s stopped=%s\n' "$total" "$running" "$stopped"
+  fi
+}
+
+vl_main() {
+  local action="dashboard" arg sub_json=0 sub_live=0 assume_yes=0
+  while (( $# > 0 )); do
+    arg="$1"
+    case "$arg" in
+      -h|--help)      vl_usage; return 0 ;;
+      -V|--version)   printf 'VOIDLINK %s\n' "$VOIDLINK_VERSION"; return 0 ;;
+      --no-color)     VOIDLINK_NO_COLOR=1 ;;
+      --ascii)        VOIDLINK_ASCII=1 ;;
+      --no-dialog)    VOIDLINK_NO_DIALOG=1 ;;
+      --self-check)   action="self-check" ;;
+      --status)       action="status" ;;
+      --json)         sub_json=1 ;;
+      --live)         sub_live=1 ;;
+      --auth-stdin)   action="auth-stdin" ;;
+      --disconnect)   action="disconnect" ;;
+      --yes|-y)       assume_yes=1 ;;
+      *)
+        printf 'VOIDLINK: unknown argument: %s\nRun voidlink --help\n' "$arg" >&2
+        return 64
+        ;;
+    esac
+    shift
+  done
+
+  vl_ui_init
+  vl_install_traps
+  if [[ "$action" != "self-check" ]]; then
+    vl_init_dirs || return 1
+  else
+    vl_init_dirs || return 1
+  fi
+
+  case "$action" in
+    self-check)
+      vl_self_check "$sub_json"
+      return $?
+      ;;
+    status)
+      vl_state_init
+      local st_args=()
+      (( sub_json )) && st_args+=("--json")
+      (( sub_live )) && st_args+=("--live")
+      vl_status_report ${st_args[@]+"${st_args[@]}"} || return $?
+      return 0
+      ;;
+    auth-stdin)
+      vl_check_deps || return 1
+      vl_state_init
+      local line=""
+      IFS= read -r line || { printf 'VOIDLINK: no token received on stdin\n' >&2; return 1; }
+      vl_auth_validate "$line"
+      local rc=$?
+      if (( rc == 0 )); then
+        vl_cache_belongs_to_user "$VL_USER_LOGIN" || vl_account_reset
+        vl_auth_persist_token "$VL_TOKEN" || return 1
+        printf 'Authenticated @%s (Codespaces access verified; token saved mode 600)\n' "$VL_USER_LOGIN"
+        return 0
+      elif (( rc == 2 && assume_yes )); then
+        vl_cache_belongs_to_user "$VL_USER_LOGIN" || vl_account_reset
+        vl_auth_persist_token "$VL_TOKEN" || return 1
+        printf 'Authenticated @%s in LIMITED mode: %s\n' "$VL_USER_LOGIN" "$VL_API_MESSAGE" >&2
+        return 2
+      fi
+      printf 'VOIDLINK authentication failed: %s\n' "$(vl_redact "$VL_API_MESSAGE")" >&2
+      return 1
+      ;;
+    disconnect)
+      if (( ! assume_yes )); then
+        printf 'VOIDLINK: --disconnect requires --yes for non-interactive use\n' >&2
+        return 64
+      fi
+      vl_state_init
+      rm -f "$TOKEN_FILE" "$AUTH_FILE" 2>/dev/null || true
+      VL_TOKEN=""
+      vl_account_reset
+      printf 'Local GitHub credentials and cached state removed.\n'
+      return 0
+      ;;
+    dashboard)
+      vl_check_deps || return 1
+      vl_state_init
+      if ! vl_auth_bootstrap; then
+        return 0
+      fi
+      vl_dashboard
+      return $?
+      ;;
+  esac
+}
+
+vl_main "$@"

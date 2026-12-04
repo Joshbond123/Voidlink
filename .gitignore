@@ -1,0 +1,18 @@
+# Secrets — NEVER commit tokens or local credential stores
+*.pem
+*.key
+.env
+.env.*
+**/credentials/
+**/github_pat*
+**/*token*.json
+!.gitkeep
+
+# Test / build scratch artifacts
+.test-work/
+.tests-work/
+.pytest_cache/
+__pycache__/
+*.pyc
+dist/
+*.log
