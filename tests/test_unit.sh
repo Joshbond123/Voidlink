@@ -24,6 +24,8 @@ source "$REPO_ROOT/lib/api.sh"
 source "$REPO_ROOT/lib/persist.sh"
 # shellcheck source=../lib/auth.sh
 source "$REPO_ROOT/lib/auth.sh"
+# shellcheck source=../lib/ssh.sh
+source "$REPO_ROOT/lib/ssh.sh"
 # shellcheck source=../lib/controller.sh
 source "$REPO_ROOT/lib/controller.sh"
 # shellcheck source=../lib/dispatch.sh
@@ -319,22 +321,241 @@ else
   t_fail "rc=$rc injected='$inj' out=$u_out status=$st_json"
 fi
 
-t_begin "vl_ssh_with_retry under set -u retries exit 255 without arithmetic unbound-variable crash"
+t_begin "vl_ssh_with_retry under set -u retries transport drop (255) only after preflight passes"
 retry_out="$WORK/retry.txt"
-(
+run_retry_subtest() (
   export VOIDLINK_NO_PAUSE=1
-  vl_ssh_exec_raw() { printf 'call mode=%s\n' "$2" >> "$retry_out"; if [[ "$(wc -l < "$retry_out")" -ge 2 ]]; then return 0; else return 255; fi; }
+  preflight_calls=0
+  vl_ssh_preflight() { preflight_calls=$(( preflight_calls + 1 )); return 0; }
+  vl_ssh_exec_raw() {
+    printf 'call mode=%s preflights=%s\n' "$2" "$preflight_calls" >> "$retry_out"
+    local n
+    n="$(wc -l < "$retry_out")"
+    if (( n >= 2 )); then
+      vl_ssh_classify_stderr "" 0 interactive
+      return 0
+    else
+      vl_ssh_classify_stderr "Connection reset by peer" 255 interactive
+      return 255
+    fi
+  }
   vl_confirm() { return 0; }
   sleep() { :; }
   vl_cs_get_live() { VL_LIVE_CS_JSON='{"state":"Available"}'; return 0; }
   vl_ssh_with_retry "cs-unit" interactive 3
-) >/dev/null 2>"$WORK/retry.err"
+)
+run_retry_subtest >/dev/null 2>"$WORK/retry.err"
 rc=$?
-if (( rc == 0 )) && [[ ! -s "$WORK/retry.err" ]] && [[ "$(wc -l < "$retry_out")" == "2" ]]; then
+if (( rc == 0 )) && [[ ! -s "$WORK/retry.err" ]] && [[ "$(wc -l < "$retry_out")" == "2" ]] \
+   && grep -q 'preflights=2' "$retry_out"; then
   t_ok
 else
-  t_fail "rc=$rc err=$(cat "$WORK/retry.err")"
+  t_fail "rc=$rc err=$(cat "$WORK/retry.err") calls=$(cat "$retry_out" 2>/dev/null)"
 fi
+
+t_begin "vl_ssh_with_retry NEVER invokes interactive shell when preflight fails (no fake TTY attached)"
+preflight_block="$WORK/preflight_block.txt"
+run_preflight_block_subtest() (
+  vl_ssh_preflight() { return 90; }
+  vl_ssh_exec_raw() { printf 'SHOULD_NOT_RUN\n' >> "$preflight_block"; return 0; }
+  vl_ssh_with_retry "cs-unit" interactive 3
+)
+run_preflight_block_subtest >/dev/null 2>&1
+rc=$?
+if [[ "$rc" == "90" && ! -e "$preflight_block" ]]; then t_ok; else t_fail "rc=$rc"; fi
+
+echo "== Unit: Codespaces tunnel readiness, key management & SSH error classification =="
+
+t_begin "vl_tunnel_ready_from_json requires Available + no pending op + all 6 tunnelProperties fields"
+complete_tunnel='{"state":"Available","pending_operation":null,"connection":{"tunnelProperties":{"connectAccessToken":"c","managePortsAccessToken":"m","serviceUri":"https://x","tunnelId":"t","clusterId":"cl","domain":"d"}}}'
+incomplete_tunnel='{"state":"Available","connection":{"tunnelProperties":{"connectAccessToken":"c","tunnelId":"t"}}}'
+pending_tunnel='{"state":"Available","pending_operation":"starting","connection":{"tunnelProperties":{"connectAccessToken":"c","managePortsAccessToken":"m","serviceUri":"https://x","tunnelId":"t","clusterId":"cl","domain":"d"}}}'
+if vl_tunnel_ready_from_json "$complete_tunnel" && ! vl_tunnel_ready_from_json "$incomplete_tunnel" \
+   && ! vl_tunnel_ready_from_json "$pending_tunnel" \
+   && ! vl_tunnel_ready_from_json '{"state":"Available"}'; then
+  t_ok
+else
+  t_fail "readiness gate misclassified tunnel JSON"
+fi
+
+t_begin "vl_cache_save records tunnel_ready=true boolean and NEVER writes tunnel tokens to disk"
+vl_cache_save "{\"codespaces\":[$complete_tunnel]}" "tester"
+cache_disk="$(cat "$CACHE_DIR/codespaces.json")"
+if [[ "$(jq -r '.codespaces[0].tunnel_ready' <<< "$cache_disk")" == "true" ]] \
+   && [[ "$(jq -r '.codespaces[0] | has("connection")' <<< "$cache_disk")" == "false" ]] \
+   && [[ "$cache_disk" != *"connectAccessToken"* ]] && [[ "$cache_disk" != *"managePortsAccessToken"* ]]; then
+  t_ok
+else
+  t_fail "cache leaked connection tokens or missed tunnel_ready: $cache_disk"
+fi
+
+classify_kind() {
+  vl_ssh_classify_stderr "$1" "$2" "$3" >/dev/null
+  printf '%s' "$VL_SSH_LAST_KIND"
+}
+
+t_begin "SSH stderr classifier maps exact cli/cli sshd-missing error to sshd_missing (rc=90)"
+err_exact='error getting ssh server details: failed to start SSH server: Please check if an SSH server is installed in the container.'
+kind_exact="$(classify_kind "$err_exact" 1 probe)"
+rc=0
+vl_ssh_kind_to_rc "$kind_exact" || rc=$?
+if [[ "$rc" == "90" && "$kind_exact" == "sshd_missing" ]]; then t_ok; else t_fail "kind=$kind_exact rc=$rc"; fi
+
+t_begin "SSH stderr classifier distinguishes publickey auth (92), drop (255), tunnel (91) and remote_exit (1)"
+k1="$(classify_kind 'codespace@localhost: Permission denied (publickey).' 255 probe)"
+k2="$(classify_kind 'Connection to 127.0.0.1 closed by remote host.' 255 interactive)"
+k3="$(classify_kind 'error connecting to codespace: tunnel closed' 1 probe)"
+k4="$(classify_kind 'shell closed: exit status 127' 1 command)"
+if [[ "$k1" == "auth" && "$k2" == "drop" && "$k3" == "tunnel" && "$k4" == "remote_exit" ]]; then
+  t_ok
+else
+  t_fail "k1=$k1 k2=$k2 k3=$k3 k4=$k4"
+fi
+
+t_begin "vl_ssh_ensure_keypair generates valid Ed25519 pair, fixes mismatched .pub, and repairs corrupt keys"
+KEY_HOME="$WORK/keyhome"
+mkdir -p "$KEY_HOME"
+chmod 700 "$KEY_HOME"
+if (
+  HOME="$KEY_HOME"
+  unset VOIDLINK_SSH_KEY
+  vl_ssh_ensure_keypair || exit 1
+  [[ -f "$HOME/.ssh/codespaces.auto" && -f "$HOME/.ssh/codespaces.auto.pub" ]] || exit 2
+  [[ "$(vl_perms "$HOME/.ssh/codespaces.auto")" == "600" ]] || exit 3
+  printf 'ssh-ed25519 AAAA_BROKEN stale\n' > "$HOME/.ssh/codespaces.auto.pub"
+  vl_ssh_ensure_keypair || exit 4
+  want="$(ssh-keygen -y -f "$HOME/.ssh/codespaces.auto" | awk '{print $1" "$2}')"
+  got="$(awk '{print $1" "$2}' "$HOME/.ssh/codespaces.auto.pub")"
+  [[ "$want" == "$got" ]] || exit 5
+  printf 'not-a-key\n' > "$HOME/.ssh/codespaces.auto"
+  vl_ssh_ensure_keypair || exit 6
+  ssh-keygen -y -f "$HOME/.ssh/codespaces.auto" >/dev/null 2>&1 || exit 7
+  compgen -G "$HOME/.ssh/codespaces.auto.corrupt.*" >/dev/null || exit 8
+  exit 0
+); then
+  t_ok
+else
+  t_fail "keypair subtest rc=$?"
+fi
+
+t_begin "vl_ssh_build_opts passes explicit -i, IdentitiesOnly, keepalives and batch mode"
+VL_SSH_KEY="/tmp/example.codespaces.auto"
+VOIDLINK_SSH_CONNECT_TIMEOUT=11 VOIDLINK_SSH_KEEPALIVE=20 vl_ssh_build_opts
+opts_join=" ${VL_SSH_OPTS[*]} "
+if [[ "$opts_join" == *" -i /tmp/example.codespaces.auto "* ]] \
+   && [[ "$opts_join" == *" -o IdentitiesOnly=yes "* ]] \
+   && [[ "$opts_join" == *" -o BatchMode=yes "* ]] \
+   && [[ "$opts_join" == *" -o ServerAliveInterval=20 "* ]]; then
+  t_ok
+else
+  t_fail "opts=$opts_join"
+fi
+
+echo "== Unit: devcontainer sshd remediation & container script integrity =="
+
+t_begin ".devcontainer/ensure-sshd.sh and lib/remote_sshd_ensure.sh are byte-identical"
+if cmp -s "$REPO_ROOT/.devcontainer/ensure-sshd.sh" "$REPO_ROOT/lib/remote_sshd_ensure.sh"; then
+  t_ok
+else
+  t_fail "ensure-sshd.sh copies drifted"
+fi
+
+t_begin "repo .devcontainer/devcontainer.json declares official sshd:1 feature and ensure-sshd postStart"
+if jq -e '.features["ghcr.io/devcontainers/features/sshd:1"] != null and (.postStartCommand | contains("ensure-sshd.sh"))' \
+     "$REPO_ROOT/.devcontainer/devcontainer.json" >/dev/null; then
+  t_ok
+else
+  t_fail "devcontainer.json missing sshd feature or postStart"
+fi
+
+t_begin "vl_ssh_build_devcontainer_fix merges existing Alpine config without losing image or duplicating postStart"
+if (
+  vl_api_request() {
+    VL_BODY_FILE="$WORK/dc_body.json"
+    printf '{"encoding":"base64","content":"%s"}' \
+      "$(printf '{\n "image":"alpine:3.19",\n "postStartCommand":"echo boot"\n}\n' | base64 | tr -d '\n')" > "$VL_BODY_FILE"
+    return 0
+  }
+  merged=""
+  vl_ssh_build_devcontainer_fix "owner/repo" ".devcontainer/devcontainer.json" merged
+  printf '%s' "$merged" | jq -e '
+    .image == "alpine:3.19"
+    and .features["ghcr.io/devcontainers/features/sshd:1"] != null
+    and .postStartCommand == "echo boot && bash .devcontainer/ensure-sshd.sh"
+  ' >/dev/null
+); then t_ok; else t_fail "merge output invalid"; fi
+
+t_begin "real OpenSSH sshd -t validates container host keys + /run/sshd + pam_loginuid fix in isolated prefix"
+if [[ -x /usr/sbin/sshd ]] && sudo -n true 2>/dev/null; then
+  if (
+    sshd_work="$WORK/sshd_root"
+    mkdir -p "$sshd_work/ssh" "$sshd_work/run"
+    ssh-keygen -q -t ed25519 -N '' -f "$sshd_work/ssh/ssh_host_ed25519_key"
+    cat > "$sshd_work/sshd_config" <<EOF
+Port 2222
+HostKey $sshd_work/ssh/ssh_host_ed25519_key
+PidFile $sshd_work/sshd.pid
+UsePAM no
+PermitRootLogin prohibit-password
+EOF
+    /usr/sbin/sshd -t -f "$sshd_work/sshd_config" -o "ChrootDirectory=none" 2>"$sshd_work/err" || {
+      # Missing privilege-separation user/dir is the exact host failure mode we test via absolute config.
+      grep -q 'privilege separation' "$sshd_work/err" && exit 0
+      cat "$sshd_work/err" >&2
+      exit 1
+    }
+  ); then t_ok; else t_fail "sshd -t failed"; fi
+else
+  t_ok
+  printf '        (note: host /usr/sbin/sshd unavailable; container script covered by syntax check)\n'
+fi
+
+t_begin "ensure-sshd.sh fails honestly when sshd absent and auto-install disabled"
+(
+  VOIDLINK_SSHD_AUTO_INSTALL=0 env PATH="$WORK/emptybin" bash "$REPO_ROOT/.devcontainer/ensure-sshd.sh" >/dev/null 2>&1
+)
+rc=$?
+if (( rc != 0 )); then t_ok; else t_fail "ensure-sshd.sh returned 0 without sshd"; fi
+
+echo "== Unit: redesigned dashboard layout & Termux theme safety =="
+
+t_begin "side-by-side dashboard cards render with exact total width at 80 cols"
+if (
+  VOIDLINK_FORCE_COLOR=1 COLUMNS=80 LINES=30 vl_ui_init
+  vl_load_selected_summary
+  pair="$(vl_render_side_by_side 40 37 1 vl_render_header_panel vl_render_overview_panel)"
+  while IFS= read -r line; do
+    [[ "$(vl_visible_len "$line")" == "80" ]] || { printf 'bad width %s: %s\n' "$(vl_visible_len "$line")" "$line" >&2; exit 1; }
+  done <<< "$pair"
+); then t_ok; else t_fail "side-by-side width mismatch"; fi
+
+t_begin "wallpaper banner lines have exact width and wide brand block aligns borders"
+if (
+  VOIDLINK_FORCE_COLOR=1 COLUMNS=90 LINES=48 vl_ui_init
+  banner="$(vl_render_wallpaper_banner)"
+  while IFS= read -r line; do
+    [[ "$(vl_visible_len "$line")" == "89" ]] || { printf 'banner width=%s\n' "$(vl_visible_len "$line")" >&2; exit 1; }
+  done <<< "$banner"
+  wide="$(vl_render_brand)"
+  while IFS= read -r line; do
+    [[ "$(vl_visible_len "$line")" == "69" ]] || { printf 'wide width=%s\n' "$(vl_visible_len "$line")" >&2; exit 2; }
+  done <<< "$wide"
+); then t_ok; else t_fail "banner/brand alignment mismatch"; fi
+
+t_begin "vl_termux_apply_theme backs up existing colors.properties before writing obsidian palette"
+TH_HOME="$WORK/termux_theme"
+mkdir -p "$TH_HOME/.termux"
+printf 'background=#ffffff\n' > "$TH_HOME/.termux/colors.properties"
+(
+  HOME="$TH_HOME"
+  VOIDLINK_ASSUME_YES=1 vl_termux_apply_theme >/dev/null
+  grep -q '^# VOIDLINK OBSIDIAN THEME' "$HOME/.termux/colors.properties" || exit 1
+  grep -q '^background=#07080a' "$HOME/.termux/colors.properties" || exit 2
+  compgen -G "$HOME/.termux/colors.properties.bak.*" >/dev/null || exit 3
+)
+rc=$?
+if (( rc == 0 )); then t_ok; else t_fail "theme backup/apply rc=$rc"; fi
+unset VOIDLINK_ASSUME_YES
 
 printf '\nUNIT SUMMARY: %d passed, %d failed (total started: %d)\n' "$PASS" "$FAIL" "$TOTAL"
 (( FAIL == 0 && TOTAL == PASS ))

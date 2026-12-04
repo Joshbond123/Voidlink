@@ -7,6 +7,7 @@ It is NOT proof of live GitHub integration; live checks are in test_live_github.
 from __future__ import annotations
 
 import argparse
+import base64
 import copy
 import json
 import re
@@ -51,8 +52,11 @@ def initial_state() -> dict:
                 "billable_owner": {"login": "termux-tester"},
                 "prebuild": None,
                 "devcontainer_path": None,
+                "retention_expires_at": "2027-01-02T10:00:00Z",
+                "pending_operation": None,
                 "_transitions_left": 0,
                 "_target_state": None,
+                "_tunnel_delay": 0,
             },
             "fuzzy-cod-omega-02": {
                 "name": "fuzzy-cod-omega-02",
@@ -79,8 +83,11 @@ def initial_state() -> dict:
                 "billable_owner": {"login": "termux-tester"},
                 "prebuild": "ready",
                 "devcontainer_path": ".devcontainer/devcontainer.json",
+                "retention_expires_at": None,
+                "pending_operation": None,
                 "_transitions_left": 0,
                 "_target_state": None,
+                "_tunnel_delay": 1,
             },
         },
         "repos": [
@@ -105,7 +112,24 @@ def initial_state() -> dict:
                 "cpus": 2, "memory_in_bytes": 8589934592, "storage_in_bytes": 34359738368,
             },
         ],
+        "repo_files": {
+            "termux-tester/alpha-ops": {
+                ".devcontainer/devcontainer.json": {
+                    "content": '{\n  "name": "Alpine broken",\n  "image": "alpine:3.19"\n}\n',
+                    "sha": "sha-alpha-dc-1",
+                },
+            },
+            "termux-tester/beta-lab-with-long-name": {
+                ".devcontainer/devcontainer.json": {
+                    "content": '{\n  "image": "mcr.microsoft.com/devcontainers/base:ubuntu",\n  "features": {"ghcr.io/devcontainers/features/sshd:1": {}}\n}\n',
+                    "sha": "sha-beta-dc-1",
+                },
+            },
+        },
         "config": {
+            "tunnel_delay_polls": 1,
+            "hide_connection": False,
+            "contents_write_http": 200,
             "user_http": 200,
             "codespaces_list_http": 200,
             "rate_limited": False,
@@ -125,8 +149,30 @@ def initial_state() -> dict:
 STATE = initial_state()
 
 
-def public_codespace(cs: dict) -> dict:
-    return {k: copy.deepcopy(v) for k, v in cs.items() if not k.startswith("_")}
+DUMMY_TUNNEL = {
+    "connectAccessToken": "SIMULATED_ONLY_NEVER_REAL_CONNECT_TOKEN",
+    "managePortsAccessToken": "SIMULATED_ONLY_NEVER_REAL_MANAGE_TOKEN",
+    "serviceUri": "https://euw.rel.tunnels.api.visualstudio.com/",
+    "tunnelId": "sim-tunnel-0001",
+    "clusterId": "euw",
+    "domain": "euw.devtunnels.ms",
+}
+
+
+def public_codespace(cs: dict, include_connection: bool = False) -> dict:
+    out = {k: copy.deepcopy(v) for k, v in cs.items() if not k.startswith("_")}
+    if cs.get("_transitions_left", 0) > 0:
+        out["pending_operation"] = cs.get("state", "").lower()
+    else:
+        out["pending_operation"] = None
+    if out.get("state") == "Shutdown" and not out.get("retention_expires_at"):
+        out["retention_expires_at"] = "2027-01-03T10:00:00Z"
+    if include_connection and not STATE["config"].get("hide_connection", False):
+        if out.get("state") == "Available" and cs.get("_tunnel_delay", 0) <= 0:
+            out["connection"] = {"tunnelProperties": copy.deepcopy(DUMMY_TUNNEL)}
+        else:
+            out["connection"] = {"tunnelProperties": {}}
+    return out
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -262,7 +308,12 @@ class Handler(BaseHTTPRequestHandler):
                 if cs["_transitions_left"] == 0 and cs["_target_state"]:
                     cs["state"] = cs["_target_state"]
                     cs["_target_state"] = None
-            return self._send(200, public_codespace(cs))
+                    if cs["state"] == "Available":
+                        cs["_tunnel_delay"] = int(cfg.get("tunnel_delay_polls", 1)) + 1
+            if cs["state"] == "Available" and cs.get("_tunnel_delay", 0) > 0:
+                cs["_tunnel_delay"] -= 1
+            include_conn = qs.get("internal", ["false"])[0] == "true"
+            return self._send(200, public_codespace(cs, include_connection=include_conn))
 
         if path == "/user/repos":
             return self._send(200, STATE["repos"])
@@ -273,6 +324,29 @@ class Handler(BaseHTTPRequestHandler):
             if not any(r["full_name"] == full for r in STATE["repos"]):
                 return self._send(404, {"message": "Not Found"})
             return self._send(200, {"total_count": len(STATE["machines"]), "machines": STATE["machines"]})
+
+        from urllib.parse import unquote
+        m = re.fullmatch(r"/repos/([^/]+)/([^/]+)/contents/(.+)", path)
+        if m:
+            full = f"{m.group(1)}/{m.group(2)}"
+            fpath = unquote(m.group(3))
+            entry = STATE.get("repo_files", {}).get(full, {}).get(fpath)
+            if not entry:
+                return self._send(404, {"message": "Not Found"})
+            b64 = base64.b64encode(entry["content"].encode("utf-8")).decode("ascii")
+            return self._send(200, {
+                "name": fpath.rsplit("/", 1)[-1], "path": fpath, "sha": entry["sha"],
+                "type": "file", "encoding": "base64", "content": b64,
+            })
+
+        m = re.fullmatch(r"/repos/([^/]+)/([^/]+)/branches/(.+)", path)
+        if m:
+            full = f"{m.group(1)}/{m.group(2)}"
+            repo = next((r for r in STATE["repos"] if r["full_name"] == full), None)
+            bname = unquote(m.group(3))
+            if not repo or bname not in (repo["default_branch"], "main", "dev"):
+                return self._send(404, {"message": "Branch not found"})
+            return self._send(200, {"name": bname, "commit": {"sha": f"commit-{bname}-1"}})
 
         m = re.fullmatch(r"/repos/([^/]+)/([^/]+)", path)
         if m:
@@ -353,8 +427,11 @@ class Handler(BaseHTTPRequestHandler):
                 "billable_owner": {"login": "termux-tester"},
                 "prebuild": None,
                 "devcontainer_path": body.get("devcontainer_path"),
+                "retention_expires_at": None,
+                "pending_operation": "queued",
                 "_transitions_left": 2,
                 "_target_state": "Available",
+                "_tunnel_delay": int(cfg.get("tunnel_delay_polls", 1)),
             }
             STATE["codespaces"][name] = cs
             return self._send(201, public_codespace(cs))
@@ -382,6 +459,39 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, public_codespace(cs))
 
         return self._send(404, {"message": "Not Found"})
+
+
+    def do_PUT(self):  # noqa: N802
+        import base64 as _b64
+        from urllib.parse import unquote
+        body = self._read_body()
+        with LOCK:
+            self._record("PUT", self.path)
+            token = self._token()
+            if token not in (VALID_PAT, CLASSIC_PAT):
+                return self._send(401 if token != LIMITED_PAT else 403, {"message": "Unauthorized"})
+            if STATE["config"].get("contents_write_http", 200) != 200:
+                return self._send(STATE["config"]["contents_write_http"], {"message": "Simulated contents write denial"})
+            path = urlparse(self.path).path
+            m = re.fullmatch(r"/repos/([^/]+)/([^/]+)/contents/(.+)", path)
+            if not m:
+                return self._send(404, {"message": "Not Found"})
+            full = f"{m.group(1)}/{m.group(2)}"
+            fpath = unquote(m.group(3))
+            files = STATE.setdefault("repo_files", {}).setdefault(full, {})
+            existing = files.get(fpath)
+            if existing and body.get("sha") != existing["sha"]:
+                return self._send(409, {"message": "sha does not match"})
+            try:
+                content = _b64.b64decode(body.get("content", "")).decode("utf-8")
+            except Exception:
+                return self._send(422, {"message": "Invalid base64 content"})
+            new_sha = f"sha-{len(files)}-{abs(hash(content)) % 100000}"
+            files[fpath] = {"content": content, "sha": new_sha}
+            return self._send(200 if existing else 201, {
+                "content": {"path": fpath, "sha": new_sha},
+                "commit": {"sha": f"commit-{new_sha}", "message": body.get("message", "")},
+            })
 
 
 def main():

@@ -107,7 +107,8 @@ t_begin "voidlink --status --json reports verified identity + expiry metadata"
 st_cached="$("$REPO_ROOT/bin/voidlink" --status --json 2>/dev/null)"
 exp_at="$(jq -r '.token_expires // ""' <<< "$st_cached")"
 if [[ "$(jq -r '.github_user' <<< "$st_cached")" == "$LIVE_USER" ]] \
-  && [[ "$(jq -r '.auth_status' <<< "$st_cached")" == "verified" ]]; then
+  && [[ "$(jq -r '.auth_status' <<< "$st_cached")" == "verified" ]] \
+  && [[ -n "$(jq -r '.ssh_health // ""' <<< "$st_cached")" ]]; then
   t_ok
   printf '           ↳ token expiration reported by GitHub: %s\n' "${exp_at:-not reported}"
 else
@@ -201,6 +202,8 @@ else
   source "$REPO_ROOT/lib/persist.sh"
   # shellcheck source=../lib/auth.sh
   source "$REPO_ROOT/lib/auth.sh"
+  # shellcheck source=../lib/ssh.sh
+  source "$REPO_ROOT/lib/ssh.sh"
   # shellcheck source=../lib/controller.sh
   source "$REPO_ROOT/lib/controller.sh"
   vl_init_dirs && vl_state_init
@@ -211,7 +214,7 @@ else
     initial_state="$(jq -r '.state' <<< "$VL_LIVE_CS_JSON")"
     VL_TARGET="$target"
     start_ok=0
-    if vl_cs_start > "$WORK/live_start.out" 2>&1; then start_ok=1; fi
+    if vl_cs_start plain "$target" > "$WORK/live_start.out" 2>&1; then start_ok=1; fi
     tunnel_code="$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 4 --max-time 6 \
       https://global.rel.tunnels.api.visualstudio.com/ 2>/dev/null || printf '000')"
     ssh_note=""
@@ -219,13 +222,17 @@ else
       ssh_note="SSH tunnel endpoint unreachable from sandbox (HTTP $tunnel_code) — live gh codespace ssh blocked by egress"
     else
       ssh_rc=0
-      vl_gh_exec codespace ssh -c "$target" -- echo VL_LIVE_SSH_OK > "$WORK/live_ssh.out" 2>&1 || ssh_rc=$?
-      grep -q VL_LIVE_SSH_OK "$WORK/live_ssh.out" && ssh_note="remote echo VL_LIVE_SSH_OK succeeded" \
-        || ssh_note="gh codespace ssh rc=$ssh_rc"
+      if vl_ssh_preflight "$target" > "$WORK/live_ssh.out" 2>&1; then
+        vl_ssh_exec_raw "$target" command 'whoami; hostname; pwd; uname -a; echo VL_LIVE_SSH_OK' >> "$WORK/live_ssh.out" 2>&1 || ssh_rc=$?
+      else
+        ssh_rc=$?
+      fi
+      grep -q VL_LIVE_SSH_OK "$WORK/live_ssh.out" && ssh_note="verified preflight + remote whoami/hostname/pwd/uname succeeded (${VL_SSH_REMOTE_USER}@${VL_SSH_REMOTE_HOST})" \
+        || ssh_note="verified SSH rc=$ssh_rc kind=${VL_SSH_LAST_KIND} detail=${VL_SSH_LAST_DETAIL}"
     fi
     restore_ok=1
     if [[ "$initial_state" == "Shutdown" ]]; then
-      vl_cs_stop > "$WORK/live_stop.out" 2>&1 || restore_ok=0
+      VOIDLINK_ASSUME_YES=1 vl_cs_stop > "$WORK/live_stop.out" 2>&1 || restore_ok=0
     fi
     if (( start_ok == 1 && restore_ok == 1 )); then
       t_ok

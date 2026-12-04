@@ -11,7 +11,7 @@ _VOIDLINK_CORE_LOADED=1
 # `nounset` IS enabled to surface undefined-variable bugs immediately.
 set -u -o pipefail
 
-readonly VOIDLINK_VERSION="2.0.0"
+readonly VOIDLINK_VERSION="2.1.0"
 readonly VOIDLINK_API_VERSION="2022-11-28"
 
 : "${HOME:?HOME must be set}"
@@ -247,7 +247,7 @@ vl_check_deps() {
   for bin in curl jq gh; do
     vl_have "$bin" || missing+=("$bin")
   done
-  if ! vl_have ssh && ! vl_have gh; then
+  if ! vl_have ssh || ! vl_have ssh-keygen; then
     missing+=("openssh")
   fi
   if (( ${#missing[@]} > 0 )); then

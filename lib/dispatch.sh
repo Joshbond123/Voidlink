@@ -187,8 +187,61 @@ vl_dispatch() {
   return "$rc"
 }
 
+# Shared helper: resolves the selected Codespace's cached row into VL_SEL_* globals.
+vl_load_selected_summary() {
+  VL_SEL_NAME="$(vl_state_get selected_codespace "")"
+  VL_SEL_STATE="NONE"
+  VL_SEL_REPO="$(vl_state_get selected_repo "")"
+  VL_SEL_BRANCH=""
+  VL_SEL_MACH=""
+  VL_SEL_MACH_SHORT=""
+  VL_SEL_GIT=""
+  VL_SEL_DIRTY="false"
+  VL_SEL_TUNNEL="$(vl_state_get selected_tunnel_ready "false")"
+  if [[ -n "$VL_SEL_NAME" ]]; then
+    local row
+    row="$(jq -c --arg n "$VL_SEL_NAME" '[.codespaces[] | select(.name == $n)][0] // empty' <<< "$VL_CACHE_JSON")"
+    if [[ -n "$row" ]]; then
+      VL_SEL_STATE="$(jq -r '.state // "Unknown"' <<< "$row")"
+      VL_SEL_REPO="$(jq -r '.repo // ""' <<< "$row")"
+      VL_SEL_BRANCH="$(jq -r '.branch // ""' <<< "$row")"
+      VL_SEL_MACH="$(jq -r 'if .cpus > 0 then "\(.cpus) vCPU · \(.mem_gb) GiB RAM · \(.storage_gb) GiB" else (.machine_display // "") end' <<< "$row")"
+      VL_SEL_MACH_SHORT="$(jq -r 'if .cpus > 0 then "\(.cpus)vCPU/\(.mem_gb)G · \(.machine)" else (.machine // .machine_display // "") end' <<< "$row")"
+      VL_SEL_DIRTY="$(jq -r 'if (.uncommitted == true or .unpushed == true) then "true" else "false" end' <<< "$row")"
+      VL_SEL_GIT="$(jq -r 'if .uncommitted == true and .unpushed == true then "dirty+unpushed"
+                            elif .uncommitted == true then "dirty"
+                            elif .unpushed == true then "unpushed"
+                            else "clean" end' <<< "$row")"
+      VL_SEL_TUNNEL="$(jq -r 'if .tunnel_ready == true then "true" else "false" end' <<< "$row")"
+    else
+      VL_SEL_STATE="UNVERIFIED"
+    fi
+  fi
+}
+
+vl_conn_color() {
+  local conn="$1"
+  case "$conn" in
+    CONNECTED)            printf '%s' "$C_OK" ;;
+    CONNECTING*|RECONNECTING*) printf '%s' "$C_WARN" ;;
+    DROPPED*|DEGRADED*|"SSH ERROR"*) printf '%s' "$C_CRIMSON" ;;
+    *)                    printf '%s' "$C_MUTED" ;;
+  esac
+}
+
+vl_ssh_health_badge() {
+  local h="${1:-UNTESTED}" err="${2:-none}"
+  case "$h" in
+    HEALTHY) printf '%b%s HEALTHY%b' "$C_OK" "$G_DOT_ON" "$C_PANEL" ;;
+    FAILED)  printf '%b%s FAILED (%s)%b' "$C_CRIMSON" "$G_DOT_OFF" "$err" "$C_PANEL" ;;
+    DROPPED) printf '%b%s DROPPED%b' "$C_WARN" "$G_DOT_OFF" "$C_PANEL" ;;
+    STOPPED) printf '%b%s STOPPED%b' "$C_MUTED" "$G_DOT_OFF" "$C_PANEL" ;;
+    *)       printf '%b%s UNTESTED%b' "$C_MUTED" "$G_DOT_OFF" "$C_PANEL" ;;
+  esac
+}
+
 vl_render_header_panel() {
-  local auth_badge user target conn target_state
+  local auth_badge user target conn expires conn_color
   case "$VL_AUTH_STATUS" in
     verified) auth_badge="${C_OK}${G_DOT_ON} VERIFIED${C_PANEL}" ;;
     limited)  auth_badge="${C_WARN}${G_DOT_ON} LIMITED${C_PANEL}" ;;
@@ -198,30 +251,30 @@ vl_render_header_panel() {
   user="@${VL_USER_LOGIN:-unlinked}"
   target="$(vl_state_get selected_codespace "none selected")"
   conn="$(vl_state_get connection_status "IDLE")"
-  local conn_color="$C_MUTED"
-  [[ "$conn" == CONNECTING* || "$conn" == RECONNECTING* ]] && conn_color="$C_WARN"
-  [[ "$conn" == DEGRADED* ]] && conn_color="$C_CRIMSON"
+  conn_color="$(vl_conn_color "$conn")"
+  expires="${VL_TOKEN_EXPIRES:-unknown}"
+  [[ "$expires" == "unknown" || -z "$expires" ]] || expires="${expires%% *}"
 
-  vl_panel_begin "UPLINK STATUS" "GITHUB CODESPACES"
-  if (( VL_W < 56 )); then
-    vl_panel_line "${C_MUTED}AUTH${C_PANEL}  ${auth_badge} ${C_BRIGHT}$(vl_truncate "$user" 18)${C_PANEL}"
-    vl_panel_line "${C_MUTED}LINK${C_PANEL}  ${conn_color}$(vl_truncate "$conn" $(( VL_W - 10 )))${C_PANEL}"
-    vl_panel_line "${C_MUTED}TRGT${C_PANEL}  ${C_EMBER}$(vl_truncate "$target" $(( VL_W - 10 )))${C_PANEL}"
+  vl_panel_begin "UPLINK STATUS" "GITHUB AUTH"
+  if (( VL_W < 46 )); then
+    vl_panel_line "${C_MUTED}AUTH${C_PANEL} ${auth_badge} ${C_BRIGHT}$(vl_truncate "$user" 18)${C_PANEL}"
+    vl_panel_line "${C_MUTED}LINK${C_PANEL} ${conn_color}$(vl_truncate "$conn" $(( VL_W - 8 )))${C_PANEL}"
+    vl_panel_line "${C_MUTED}TRGT${C_PANEL} ${C_EMBER}$(vl_truncate "$target" $(( VL_W - 8 )))${C_PANEL}"
   else
-    vl_panel_line "${C_MUTED}AUTH  ${C_PANEL}${auth_badge}   ${C_MUTED}USER${C_PANEL}  ${C_BRIGHT}${user}${C_PANEL}"
-    vl_panel_line "${C_MUTED}LINK  ${C_PANEL}${conn_color}$(vl_truncate "$conn" 30)${C_PANEL}"
-    vl_panel_line "${C_MUTED}TRGT  ${C_PANEL}${C_EMBER}$(vl_truncate "$target" $(( VL_W - 10 )))${C_PANEL}"
+    vl_panel_line "${C_MUTED}AUTH ${C_PANEL}${auth_badge}  ${C_MUTED}USER ${C_PANEL}${C_BRIGHT}$(vl_truncate "$user" $(( VL_W - 26 )))${C_PANEL}"
+    vl_panel_line "${C_MUTED}LINK ${C_PANEL}${conn_color}$(vl_pad_text "$(vl_truncate "$conn" 18)" 18)${C_PANEL} ${C_MUTED}PAT ${C_PANEL}${C_ICE}${expires}${C_PANEL}"
+    vl_panel_line "${C_MUTED}TRGT ${C_PANEL}${C_EMBER}$(vl_truncate "$target" $(( VL_W - 9 )))${C_PANEL}"
   fi
   vl_panel_end
 }
 
 vl_render_overview_panel() {
-  local total running stopped other sel target_state machine_disp cache_tag
+  local total running stopped other cache_tag
   total="$(jq -r '.total_count // 0' <<< "$VL_CACHE_JSON")"
   running="$(jq -r '.running // 0' <<< "$VL_CACHE_JSON")"
   stopped="$(jq -r '.stopped // 0' <<< "$VL_CACHE_JSON")"
   other="$(jq -r '.other // 0' <<< "$VL_CACHE_JSON")"
-  sel="$(vl_state_get selected_codespace "")"
+  vl_load_selected_summary
 
   if [[ "$(vl_cache_meta_stale)" == "true" ]]; then
     cache_tag="CACHED/OFFLINE"
@@ -233,26 +286,96 @@ vl_render_overview_panel() {
     cache_tag="SYNC ${age}s AGO"
   fi
 
-  target_state="NONE"
-  machine_disp=""
-  if [[ -n "$sel" ]]; then
-    local row
-    row="$(jq -c --arg n "$sel" '[.codespaces[] | select(.name == $n)][0] // empty' <<< "$VL_CACHE_JSON")"
-    if [[ -n "$row" ]]; then
-      target_state="$(jq -r '.state' <<< "$row")"
-      machine_disp="$(jq -r 'if .cpus > 0 then "\(.machine_display) (\(.cpus)vCPU/\(.mem_gb)G)" else .machine_display end' <<< "$row")"
-    else
-      target_state="UNVERIFIED"
-    fi
-  fi
-
   vl_panel_begin "SYSTEM OVERVIEW" "$cache_tag"
   local c1="${C_BRIGHT}TOTAL ${total}${C_PANEL}"
   local c2="${C_OK}RUN ${running}${C_PANEL}"
   local c3="${C_MUTED}STOP ${stopped}${C_PANEL}"
   local c4="${C_WARN}OTHER ${other}${C_PANEL}"
-  vl_panel_line "  ${c1}   ${c2}   ${c3}   ${c4}"
-  vl_panel_line "${C_MUTED}TARGET${C_PANEL} $(vl_state_badge "$target_state") ${C_MUTED}$(vl_truncate "${machine_disp:-no machine selected}" $(( VL_W - 26 )))${C_PANEL}"
+  vl_panel_line "${c1}  ${c2}  ${c3}  ${c4}"
+  vl_panel_line "${C_MUTED}STATE${C_PANEL} $(vl_state_badge "$VL_SEL_STATE") ${C_CYAN}$(vl_truncate "${VL_SEL_MACH_SHORT:-no machine selected}" $(( VL_W - 22 )))${C_PANEL}"
+  local git_col="$C_OK"
+  [[ "$VL_SEL_DIRTY" == "true" ]] && git_col="$C_WARN"
+  local repo_line="${VL_SEL_REPO:-no repository}"
+  [[ -z "$VL_SEL_BRANCH" ]] || repo_line+=" @ ${VL_SEL_BRANCH}"
+  local git_disp="$VL_SEL_GIT"
+  [[ "$git_disp" == "dirty+unpushed" ]] && git_disp="dirty*"
+  local repo_w=$(( VL_W - 10 - ${#git_disp} ))
+  (( repo_w < 8 )) && repo_w=8
+  vl_panel_line "${C_MUTED}REPO${C_PANEL} ${C_TEXT}$(vl_pad_text "$(vl_truncate "$repo_line" "$repo_w")" "$repo_w")${C_PANEL} ${git_col}${git_disp}${C_PANEL}"
+  vl_panel_end
+}
+
+vl_render_target_panel() {
+  vl_load_selected_summary
+  local dcpath tun_ret retention tun_col
+  dcpath="$(vl_state_get selected_devcontainer "")"
+  [[ -n "$dcpath" ]] || dcpath="default universal image"
+  if [[ "$VL_SEL_STATE" == "Shutdown" ]]; then
+    retention="$(vl_state_get selected_retention "")"
+    if [[ -n "$retention" ]]; then retention="until ${retention:0:10}"; else retention="disk retained"; fi
+  else
+    retention="stop keeps disk"
+  fi
+  if [[ "$VL_SEL_TUNNEL" == "true" ]]; then
+    tun_col="${C_OK}ready${C_PANEL}"
+  elif [[ "$VL_SEL_STATE" == "Available" ]]; then
+    tun_col="${C_WARN}probe-gated${C_PANEL}"
+  else
+    tun_col="${C_MUTED}offline${C_PANEL}"
+  fi
+  vl_panel_begin "TARGET MACHINE" "REMOTE LINUX"
+  vl_kv "NAME" "${C_EMBER}$(vl_truncate "${VL_SEL_NAME:-none selected}" $(( VL_W - 15 )))${C_PANEL}"
+  vl_kv "STATE" "$(vl_state_badge "$VL_SEL_STATE")"
+  vl_kv "SPECS" "$(vl_truncate "${VL_SEL_MACH:-unknown}" $(( VL_W - 15 )))"
+  vl_kv "DEVCONT" "$(vl_truncate "$dcpath" $(( VL_W - 15 )))"
+  vl_kv "TUNNEL" "$tun_col  ${C_MUTED}${retention}${C_PANEL}"
+  vl_panel_end
+}
+
+vl_render_ssh_panel() {
+  local ssh_h ssh_err verified endpoint workdir last_exit
+  ssh_h="$(vl_state_get ssh_health "UNTESTED")"
+  ssh_err="$(vl_state_get last_ssh_error_kind "none")"
+  verified="$(vl_state_get last_ssh_verified_at "")"
+  endpoint="$(vl_state_get remote_endpoint "")"
+  workdir="$(vl_state_get remote_workdir "")"
+  last_exit="$(vl_state_get last_session_exit "-")"
+  [[ -z "$verified" ]] || verified="${verified:11:8} UTC"
+
+  vl_panel_begin "SSH & PERSISTENCE" "VERIFIED PROBE"
+  vl_kv "SSH" "$(vl_ssh_health_badge "$ssh_h" "$ssh_err")"
+  vl_kv "REMOTE" "${C_CYAN}$(vl_truncate "${endpoint:-not verified yet — run [1] Connect}" $(( VL_W - 15 )))${C_PANEL}"
+  vl_kv "WORKDIR" "$(vl_truncate "${workdir:-/workspaces/*}" $(( VL_W - 15 )))"
+  vl_kv "CHECKED" "${verified:-never}  ${C_MUTED}last exit:${last_exit}${C_PANEL}"
+  vl_panel_line "${C_MUTED}Stop keeps disk ${G_SEP} Delete wipes data${C_PANEL}"
+  vl_panel_end
+}
+
+vl_render_quick_actions() {
+  local w=$(( VL_W - 4 ))
+  local qa=" ${C_CRIMSON}${C_BOLD}[1] CONNECT${C_PANEL}  ${C_CYAN}[8] TERMINAL${C_PANEL}  ${C_WARN}[9] RECONNECT${C_PANEL}  ${C_MUTED}[4] STOP${C_PANEL}  ${C_CRIMSON}[r] REFRESH${C_PANEL}"
+  vl_panel_line "$qa"
+}
+
+vl_render_short_screen_hud() {
+  # Fits phones with soft keyboard open (<25 rows): all critical state in 5 rows.
+  local total running stopped sel st conn ssh_h
+  total="$(jq -r '.total_count // 0' <<< "$VL_CACHE_JSON")"
+  running="$(jq -r '.running // 0' <<< "$VL_CACHE_JSON")"
+  stopped="$(jq -r '.stopped // 0' <<< "$VL_CACHE_JSON")"
+  vl_load_selected_summary
+  conn="$(vl_state_get connection_status "IDLE")"
+  ssh_h="$(vl_state_get ssh_health "UNTESTED")"
+  local ov_tag="SYNC"
+  [[ "$(vl_cache_meta_stale)" == "true" ]] && ov_tag="CACHED"
+  vl_panel_begin "UPLINK STATUS" "$ov_tag"
+  local auth_short="DISCONNECTED"
+  [[ "$VL_AUTH_STATUS" == "verified" ]] && auth_short="VERIFIED"
+  [[ "$VL_AUTH_STATUS" == "offline" ]] && auth_short="OFFLINE"
+  [[ "$VL_AUTH_STATUS" == "limited" ]] && auth_short="LIMITED"
+  vl_panel_line "${C_OK}${auth_short}${C_PANEL} ${C_BRIGHT}@${VL_USER_LOGIN:-unlinked}${C_PANEL} ${C_MUTED}${G_SEP}${C_PANEL} $(vl_conn_color "$conn")${conn}${C_PANEL}"
+  vl_panel_line "${C_BRIGHT}TOTAL ${total}${C_PANEL} ${C_OK}RUN ${running}${C_PANEL} ${C_MUTED}STOP ${stopped}${C_PANEL} ${G_SEP} $(vl_ssh_health_badge "$ssh_h" "")"
+  vl_panel_line "${C_EMBER}$(vl_truncate "${VL_SEL_NAME:-none selected}" $(( VL_W - 16 )))${C_PANEL} $(vl_state_badge "$VL_SEL_STATE")"
   vl_panel_end
 }
 
@@ -296,13 +419,17 @@ vl_render_menu_list() {
 vl_render_menu_grid() {
   local cell_w=$(( (VL_W - 5) / 2 )) i left right
   vl_panel_begin "MAIN OPERATIONS" "1-12 ${G_SEP} r ${G_SEP} ?"
+  if (( VL_LINES >= 35 && VL_COLS >= 76 )); then
+    vl_render_quick_actions
+    vl_panel_sep
+  fi
   for i in 1 3 5 7 9 11; do
     local j=$(( i + 1 ))
-    left="$(printf ' %b[%2d]%b %s' "$C_CRIMSON$C_BOLD" "$i" "$C_PANEL" "${VL_CMD_SHORT[$i]}")"
-    right="$(printf ' %b[%2d]%b %s' "$C_CRIMSON$C_BOLD" "$j" "$C_PANEL" "${VL_CMD_SHORT[$j]}")"
+    left="$(printf ' %b[%2d]%b %b%s' "$C_CRIMSON$C_BOLD" "$i" "$C_PANEL" "$C_TEXT" "${VL_CMD_SHORT[$i]}")"
+    right="$(printf ' %b[%2d]%b %b%s' "$C_CRIMSON$C_BOLD" "$j" "$C_PANEL" "$C_TEXT" "${VL_CMD_SHORT[$j]}")"
     if (( cell_w >= 24 )); then
-      left="$(printf ' %b[%2d]%b %s' "$C_CRIMSON$C_BOLD" "$i" "$C_PANEL" "${VL_CMD_LABEL[$i]}")"
-      right="$(printf ' %b[%2d]%b %s' "$C_CRIMSON$C_BOLD" "$j" "$C_PANEL" "${VL_CMD_LABEL[$j]}")"
+      left="$(printf ' %b[%2d]%b %b%s' "$C_CRIMSON$C_BOLD" "$i" "$C_PANEL" "$C_BRIGHT" "${VL_CMD_LABEL[$i]}")"
+      right="$(printf ' %b[%2d]%b %b%s' "$C_CRIMSON$C_BOLD" "$j" "$C_PANEL" "$C_BRIGHT" "${VL_CMD_LABEL[$j]}")"
     fi
     vl_panel_line "$(vl_pad_text "$left" "$cell_w")${C_GLOW}${G_V}${C_PANEL} $(vl_pad_text "$right" "$cell_w")"
   done
@@ -311,40 +438,39 @@ vl_render_menu_grid() {
 
 vl_render_dashboard() {
   vl_clear
+  vl_boot_scan || true
   vl_render_brand
-  printf '\n'
 
-  # Choose layout that fits without scrolling on Android portrait keyboards.
   local use_grid=0
   if (( VL_FORCE_GRID )); then
     use_grid=1
-  elif (( VL_LINES < 38 && VL_W >= 44 )); then
+  elif (( VL_LINES < 46 && VL_W >= 44 )); then
     use_grid=1
   fi
 
+  (( VL_LINES < 19 )) || printf '\n'
   if (( VL_LINES < 25 )); then
-    # Very short screen (phone with tall soft keyboard): merge header + overview.
-    vl_render_header_panel
-    local total running stopped sel st
-    total="$(jq -r '.total_count // 0' <<< "$VL_CACHE_JSON")"
-    running="$(jq -r '.running // 0' <<< "$VL_CACHE_JSON")"
-    stopped="$(jq -r '.stopped // 0' <<< "$VL_CACHE_JSON")"
-    sel="$(vl_state_get selected_codespace "")"
-    st="NONE"
-    if [[ -n "$sel" ]]; then
-      st="$(jq -r --arg n "$sel" '([.codespaces[] | select(.name == $n)][0].state // "UNVERIFIED")' <<< "$VL_CACHE_JSON")"
+    # Soft keyboard open / split-screen: ultra-compact HUD.
+    vl_render_short_screen_hud
+  elif (( VL_COLS >= 76 )); then
+    # Side-by-side HUD cards: exact column math (LW+1) + 1 gap + (RW+1) = VL_COLS.
+    local avail=$(( VL_W > 96 ? 97 : VL_COLS )) lw rw
+    lw=$(( (avail - 3) / 2 ))
+    rw=$(( avail - 3 - lw ))
+    vl_render_side_by_side "$lw" "$rw" 1 vl_render_header_panel vl_render_overview_panel
+    if (( VL_LINES >= 31 )); then
+      printf '\n'
+      vl_render_side_by_side "$lw" "$rw" 1 vl_render_target_panel vl_render_ssh_panel
     fi
-    local ov_tag="SYNC"
-    [[ "$(vl_cache_meta_stale)" == "true" ]] && ov_tag="CACHED"
-    vl_panel_begin "OVERVIEW" "$ov_tag"
-    vl_panel_line "${C_BRIGHT}TOTAL ${total}${C_PANEL} ${C_OK}RUN ${running}${C_PANEL} ${C_MUTED}STOP ${stopped}${C_PANEL} ${G_SEP} $(vl_state_badge "$st")"
-    vl_panel_end
   else
+    # Narrow portrait phone: stacked cards with crisp 1-column readability.
     vl_render_header_panel
-    printf '\n'
-    vl_render_overview_panel
+    if (( VL_LINES >= 32 )); then
+      printf '\n'
+      vl_render_ssh_panel
+    fi
   fi
-  printf '\n'
+  (( VL_LINES < 19 )) || printf '\n'
 
   if (( use_grid )); then
     vl_render_menu_grid
@@ -362,8 +488,8 @@ vl_show_help() {
   vl_panel_line "${C_BRIGHT}? / h / help  ${C_PANEL}  Show this help screen"
   vl_panel_line "${C_BRIGHT}q / 0 / 12    ${C_PANEL}  Exit application cleanly"
   vl_panel_sep
-  vl_panel_line "${C_MUTED}1 Connect${C_PANEL}      Auto-starts target if stopped, then opens SSH."
-  vl_panel_line "${C_MUTED}8 Terminal${C_PANEL}     Interactive shell OR one-shot remote command."
+  vl_panel_line "${C_MUTED}1 Connect${C_PANEL}      Starts target if stopped, waits for tunnel, verifies sshd."
+  vl_panel_line "${C_MUTED}8 Terminal${C_PANEL}     Verified SSH shell, identity check, Git sync & file copy."
   vl_panel_line "${C_MUTED}9 Reconnect${C_PANEL}    Resumes last SSH target with transport retries."
   vl_panel_line "${C_MUTED}5 Create${C_PANEL}       Requires typed CREATE before any billable API call."
   vl_panel_sep
@@ -385,7 +511,7 @@ vl_dashboard() {
   while (( ! VL_EXIT_REQUESTED )); do
     vl_render_dashboard
     VL_REDRAW=0
-    printf '\n'
+    (( VL_LINES < 19 )) || printf '\n'
     rc=0
     vl_read_line "  ${C_CRIMSON}${C_BOLD}VOIDLINK${C_RESET} ${C_MUTED}::${C_RESET} " raw || rc=$?
     if (( rc != 0 )); then

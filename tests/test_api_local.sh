@@ -51,6 +51,8 @@ source "$REPO_ROOT/lib/api.sh"
 source "$REPO_ROOT/lib/persist.sh"
 # shellcheck source=../lib/auth.sh
 source "$REPO_ROOT/lib/auth.sh"
+# shellcheck source=../lib/ssh.sh
+source "$REPO_ROOT/lib/ssh.sh"
 # shellcheck source=../lib/controller.sh
 source "$REPO_ROOT/lib/controller.sh"
 # shellcheck source=../lib/dispatch.sh
@@ -266,7 +268,7 @@ if assert_eq "$before" "$after" && (( rc != 0 )); then t_ok; else
 fi
 
 t_begin "typed CREATE wizard provisions 15m idle timeout on smallest SKU & auto-selects"
-wizard_input=$'2\ntermux-tester/alpha-ops\n1\n\n15\n\n\nCREATE\n'
+wizard_input=$'2\ntermux-tester/alpha-ops\n2\n1\n\n15\n\n\nn\nCREATE\n'
 rc=0; vl_cs_create <<< "$wizard_input" > "$WORK/cmd.out" 2>&1 || rc=$?; out="$(cat "$WORK/cmd.out")"
 sel="$(vl_state_get selected_codespace "")"
 payload="$(sim_get /_test/state | jq -c '.last_create_payload')"
@@ -279,7 +281,7 @@ fi
 
 t_begin "wizard rejects out-of-range idle timeout (999) before POST"
 before="$(sim_get /_test/state | jq -r '.create_counter')"
-vl_cs_create <<< $'2\ntermux-tester/alpha-ops\n1\n\n999\n' >/dev/null 2>&1 || true
+vl_cs_create <<< $'2\ntermux-tester/alpha-ops\n2\n1\n\n999\n' >/dev/null 2>&1 || true
 after="$(sim_get /_test/state | jq -r '.create_counter')"
 assert_eq "$before" "$after" && t_ok
 
@@ -290,6 +292,59 @@ rc=0; vl_cs_create <<< "$wizard_input" > "$WORK/cmd.out" 2>&1 || rc=$?; out="$(c
 sim_post /_test/configure '{"config":{"create_http":201}}'
 if (( rc != 0 )) && assert_eq "$prev_sel" "$(vl_state_get selected_codespace "")" && [[ "$out" == *"402"* ]]; then t_ok; else
   if [[ -z "${_VL_FAILED:-}" ]]; then t_fail "condition false"; fi
+fi
+
+echo "== Local HTTP: duplicate prevention, delayed tunnel readiness & devcontainer commit =="
+
+t_begin "Menu [5] duplicate check defaults to reuse/cancel and makes zero POST /user/codespaces on existing repo"
+sim_post /_test/reset '{}' >/dev/null
+before="$(sim_get /_test/state | jq -r '.create_counter')"
+rc=0; vl_cs_create <<< $'2\ntermux-tester/alpha-ops\n0\n' > "$WORK/dup.out" 2>&1 || rc=$?
+after="$(sim_get /_test/state | jq -r '.create_counter')"
+dup_out="$(cat "$WORK/dup.out")"
+if assert_eq "$before" "$after" && [[ "$dup_out" == *"EXISTING CODESPACES"* ]]; then
+  t_ok
+else
+  t_fail "duplicate guard failed: $dup_out"
+fi
+
+t_begin "vl_cs_wait_tunnel_ready polls ?internal=true&refresh=true until tunnelProperties are issued"
+sim_post /_test/reset '{}' >/dev/null
+sim_post /_test/configure '{"config":{"tunnel_delay_polls":3}}' >/dev/null
+vl_state_set_str selected_codespace "psychic-space-barnacle-01"
+rc=0; vl_cs_start with-tunnel > "$WORK/tun.out" 2>&1 || rc=$?
+tun_out="$(cat "$WORK/tun.out")"
+internal_polls="$(sim_get /_test/requests | jq '[.[] | select(.path | contains("psychic-space-barnacle-01?internal=true&refresh=true"))] | length')"
+if assert_eq "0" "$rc" && (( internal_polls >= 3 )) && [[ "$tun_out" == *"Tunnel endpoint ready"* ]]; then
+  t_ok
+else
+  t_fail "rc=$rc polls=$internal_polls out=$tun_out"
+fi
+
+t_begin "vl_cs_wait_tunnel_ready times out honestly when connection present but tunnelProperties never issued"
+sim_post /_test/reset '{}' >/dev/null
+sim_post /_test/configure '{"config":{"tunnel_delay_polls":999}}' >/dev/null
+vl_state_set_str selected_codespace "psychic-space-barnacle-01"
+( VOIDLINK_TUNNEL_WAIT=1 vl_cs_start with-tunnel >/dev/null 2>&1 )
+rc=$?
+if [[ "$rc" == "3" ]]; then t_ok; else t_fail "expected timeout rc=3 got rc=$rc"; fi
+sim_post /_test/configure '{"config":{"tunnel_delay_polls":1}}' >/dev/null
+
+t_begin "vl_ssh_commit_devcontainer_fix PUTs merged devcontainer.json + ensure-sshd.sh via Contents API"
+sim_post /_test/reset '{}' >/dev/null
+VL_LIVE_CS_JSON='{"git_status":{"ref":"main"}}'
+rc=0
+vl_ssh_commit_devcontainer_fix "termux-tester/alpha-ops" ".devcontainer/devcontainer.json" \
+  <<< 'COMMIT FIX' > "$WORK/dc_commit.out" 2>&1 || rc=$?
+st="$(sim_get /_test/state)"
+dc_text="$(jq -r '.repo_files["termux-tester/alpha-ops"][".devcontainer/devcontainer.json"].content' <<< "$st")"
+es_text="$(jq -r '.repo_files["termux-tester/alpha-ops"][".devcontainer/ensure-sshd.sh"].content' <<< "$st")"
+if assert_eq "0" "$rc" \
+   && jq -e '.image == "alpine:3.19" and .features["ghcr.io/devcontainers/features/sshd:1"] != null' >/dev/null <<< "$dc_text" \
+   && [[ "$es_text" == *"ssh-keygen -A"* ]]; then
+  t_ok
+else
+  t_fail "rc=$rc out=$(cat "$WORK/dc_commit.out")"
 fi
 
 echo "== Local HTTP: token never appears on disk outside credential file or in logs =="

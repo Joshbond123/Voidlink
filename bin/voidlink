@@ -45,6 +45,8 @@ source "$VOIDLINK_LIB_DIR/api.sh"
 source "$VOIDLINK_LIB_DIR/persist.sh"
 # shellcheck source=lib/auth.sh
 source "$VOIDLINK_LIB_DIR/auth.sh"
+# shellcheck source=lib/ssh.sh
+source "$VOIDLINK_LIB_DIR/ssh.sh"
 # shellcheck source=lib/controller.sh
 source "$VOIDLINK_LIB_DIR/controller.sh"
 # shellcheck source=lib/dispatch.sh
@@ -79,11 +81,12 @@ EOF
 
 vl_self_check() {
   local ok=1 out_json="${1:-0}"
-  local dep_curl=0 dep_jq=0 dep_gh=0 dep_ssh=0 dep_dialog=0 termux=0 gh_ssh=0
+  local dep_curl=0 dep_jq=0 dep_gh=0 dep_ssh=0 dep_keygen=0 dep_dialog=0 termux=0 gh_ssh=0
   vl_have curl && dep_curl=1 || ok=0
   vl_have jq && dep_jq=1 || ok=0
   vl_have gh && dep_gh=1 || ok=0
-  vl_have ssh && dep_ssh=1
+  vl_have ssh && dep_ssh=1 || ok=0
+  vl_have ssh-keygen && dep_keygen=1 || ok=0
   vl_have dialog && dep_dialog=1
   vl_is_termux && termux=1
   if (( dep_gh )) && gh codespace ssh --help >/dev/null 2>&1; then gh_ssh=1; else ok=0; fi
@@ -101,11 +104,12 @@ vl_self_check() {
       --arg prefix "${PREFIX:-}" \
       --argjson ok "$ok" --argjson termux "$termux" \
       --argjson curl "$dep_curl" --argjson jq "$dep_jq" --argjson gh "$dep_gh" \
-      --argjson ssh "$dep_ssh" --argjson dialog "$dep_dialog" --argjson gh_codespace_ssh "$gh_ssh" \
+      --argjson ssh "$dep_ssh" --argjson keygen "$dep_keygen" \
+      --argjson dialog "$dep_dialog" --argjson gh_codespace_ssh "$gh_ssh" \
       --arg token_mode "$tok_mode" --arg cred_dir_mode "$cred_mode" \
       '{ok: ($ok == 1), version: $version, app_dir: $app_dir, prefix: $prefix,
         termux_detected: ($termux == 1),
-        dependencies: {curl: ($curl==1), jq: ($jq==1), gh: ($gh==1), openssh: ($ssh==1),
+        dependencies: {curl: ($curl==1), jq: ($jq==1), gh: ($gh==1), openssh: ($ssh==1 and $keygen==1),
                        dialog_optional: ($dialog==1), gh_codespace_ssh: ($gh_codespace_ssh==1)},
         permissions: {token_mode: $token_mode, cred_dir_mode: $cred_dir_mode}}'
   else
@@ -141,9 +145,10 @@ vl_status_report() {
       vl_cs_refresh quiet || true
     fi
   fi
-  local sel conn total running stopped
+  local sel conn total running stopped ssh_health
   sel="$(vl_state_get selected_codespace "")"
   conn="$(vl_state_get connection_status "IDLE")"
+  ssh_health="$(vl_state_get ssh_health "UNTESTED")"
   total="$(jq -r '.total_count // 0' <<< "$VL_CACHE_JSON")"
   running="$(jq -r '.running // 0' <<< "$VL_CACHE_JSON")"
   stopped="$(jq -r '.stopped // 0' <<< "$VL_CACHE_JSON")"
@@ -153,11 +158,12 @@ vl_status_report() {
     jq -nc --arg auth "$VL_AUTH_STATUS" --arg user "$VL_USER_LOGIN" \
       --arg cs_access "$VL_CS_ACCESS" --arg expires "$VL_TOKEN_EXPIRES" \
       --arg validated_at "$VL_VALIDATED_AT" --argjson live_check "$live_json" \
-      --arg selected "$sel" --arg connection "$conn" \
+      --arg selected "$sel" --arg connection "$conn" --arg ssh_health "$ssh_health" \
       --argjson total "$total" --argjson running "$running" --argjson stopped "$stopped" \
       '{auth_status: $auth, live_check: $live_check, validated_at: $validated_at,
         github_user: $user, codespace_access: $cs_access,
         token_expires: $expires, selected_codespace: $selected, connection: $connection,
+        ssh_health: $ssh_health,
         counts: {total: $total, running: $running, stopped: $stopped}}'
   else
     local src="saved metadata"
@@ -168,6 +174,7 @@ vl_status_report() {
     printf 'Expires     : %s\n' "${VL_TOKEN_EXPIRES:-unknown}"
     printf 'Selected    : %s\n' "${sel:-none}"
     printf 'Connection  : %s\n' "$conn"
+    printf 'SSH health  : %s\n' "$ssh_health"
     printf 'Codespaces  : total=%s running=%s stopped=%s\n' "$total" "$running" "$stopped"
   fi
 }
