@@ -416,39 +416,13 @@ THEME
 }
 
 vl_render_brand() {
-  if (( VL_COMPACT || VL_LINES < 44 )); then
-    if (( VL_LINES < 19 )); then
-      local left="  ${C_CRIMSON}${C_BOLD}${G_SCAN}${G_SCAN} VOIDLINK ${C_MUTED}v${VOIDLINK_VERSION} ${C_BORDER}${G_V} ${C_ICE}SECURE UPLINK${C_RESET}"
-      printf '%s\n' "$(vl_truncate "$left" "$VL_COLS")"
-    else
-      vl_render_wallpaper_banner
-    fi
+  # Keep the circuit wallpaper visible on desktop and mobile. The previous
+  # wide-screen ASCII-logo branch bypassed the wallpaper entirely.
+  if (( VL_LINES < 19 )); then
+    local left="  ${C_CRIMSON}${C_BOLD}${G_SCAN}${G_SCAN} VOIDLINK ${C_MUTED}v${VOIDLINK_VERSION} ${C_BORDER}${G_V} ${C_ICE}SECURE UPLINK${C_RESET}"
+    printf '%s\\n' "$(vl_truncate "$left" "$VL_COLS")"
   else
-    # Wide terminal: wallpaper side rails frame the block logo + tagline.
-    printf ' %b%s%s%s%b\n' "$C_GLOW" "$G_DTL" "$(vl_repeat "$G_DH" 66)" "$G_DTR" "$C_RESET"
-    local logo_lines=(
-      '██╗   ██╗ ██████╗ ██╗██████╗ ██╗     ██╗███╗   ██╗██╗  ██╗'
-      '██║   ██║██╔═══██╗██║██╔══██╗██║     ██║████╗  ██║██║ ██╔╝'
-      '██║   ██║██║   ██║██║██║  ██║██║     ██║██╔██╗ ██║█████╔╝'
-      '╚██╗ ██╔╝██║   ██║██║██║  ██║██║     ██║██║╚██╗██║██╔═██╗'
-      ' ╚████╔╝ ╚██████╔╝██║██████╔╝███████╗██║██║ ╚████║██║  ██╗'
-      '  ╚═══╝   ╚═════╝ ╚═╝╚═════╝ ╚══════╝╚═╝╚═╝  ╚═══╝╚═╝  ╚═╝'
-    )
-    local li row_txt
-    for li in "${logo_lines[@]}"; do
-      if (( VL_UTF8 )); then
-        row_txt="$(vl_pad_text " ${C_CRIMSON}${C_BOLD}${li}" 66)"
-        printf ' %b%s%b%s%b%s\n' "$C_GLOW" "$G_DV" "$C_PANEL" "$row_txt" "$C_GLOW" "$G_DV$C_RESET"
-      else
-        row_txt="$(vl_pad_text " ${C_CRIMSON}${C_BOLD}VOIDLINK${C_PANEL} ${C_ICE}// OPENHANDS SANDBOX UPLINK" 66)"
-        printf ' %b%s%b%s%b%s\n' "$C_GLOW" "$G_DV" "$C_PANEL" "$row_txt" "$C_GLOW" "$G_DV$C_RESET"
-        break
-      fi
-    done
-    local tag_txt=" ${C_ICE}OPENHANDS REMOTE COMPUTER CONTROLLER ${C_PANEL} ${C_MUTED}[v${VOIDLINK_VERSION}]"
-    row_txt="$(vl_pad_text "$tag_txt" 66)"
-    printf ' %b%s%b%s%b%s\n' "$C_GLOW" "$G_DV" "$C_PANEL" "$row_txt" "$C_GLOW" "$G_DV$C_RESET"
-    printf ' %b%s%s%s%b\n' "$C_GLOW" "$G_DBL" "$(vl_repeat "$G_DH" 66)" "$G_DBR" "$C_RESET"
+    vl_render_wallpaper_banner
   fi
 }
 
