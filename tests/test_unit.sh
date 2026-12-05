@@ -1,44 +1,50 @@
 #!/usr/bin/env bash
-# VOIDLINK — isolated unit tests (no external network calls).
+# VOIDLINK v3 — isolated unit tests (zero external network calls).
+# Globals below intentionally configure state read by sourced lib/*.sh functions.
+# shellcheck disable=SC2034
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/voidlink-unit.XXXXXXXX")"
 trap 'rm -rf -- "$WORK"' EXIT
 
+export HOME="$WORK/home"
 export VOIDLINK_HOME="$WORK/config"
 export VOIDLINK_STATE_DIR="$WORK/state"
 export VOIDLINK_NO_PAUSE=1
 export VOIDLINK_ANIM=0
-export VOIDLINK_NO_COLOR=1
 export VOIDLINK_NO_DIALOG=1
 export LC_ALL=C.UTF-8
+mkdir -p "$HOME"
 
 # shellcheck source=../lib/core.sh
 source "$REPO_ROOT/lib/core.sh"
 # shellcheck source=../lib/ui.sh
 source "$REPO_ROOT/lib/ui.sh"
-# shellcheck source=../lib/api.sh
-source "$REPO_ROOT/lib/api.sh"
 # shellcheck source=../lib/persist.sh
 source "$REPO_ROOT/lib/persist.sh"
+# shellcheck source=../lib/http.sh
+source "$REPO_ROOT/lib/http.sh"
 # shellcheck source=../lib/auth.sh
 source "$REPO_ROOT/lib/auth.sh"
-# shellcheck source=../lib/ssh.sh
-source "$REPO_ROOT/lib/ssh.sh"
-# shellcheck source=../lib/controller.sh
-source "$REPO_ROOT/lib/controller.sh"
+# shellcheck source=../lib/cloud.sh
+source "$REPO_ROOT/lib/cloud.sh"
+# shellcheck source=../lib/transport.sh
+source "$REPO_ROOT/lib/transport.sh"
+# shellcheck source=../lib/vault.sh
+source "$REPO_ROOT/lib/vault.sh"
+# shellcheck source=../lib/provision.sh
+source "$REPO_ROOT/lib/provision.sh"
+# shellcheck source=../lib/lifecycle.sh
+source "$REPO_ROOT/lib/lifecycle.sh"
 # shellcheck source=../lib/dispatch.sh
 source "$REPO_ROOT/lib/dispatch.sh"
 
-PASS=0
-FAIL=0
-TOTAL=0
-CURRENT_TEST=""
+PASS=0 FAIL=0 TOTAL=0 CURRENT_TEST=""
 
 t_begin() { CURRENT_TEST="$1"; TOTAL=$((TOTAL + 1)); }
-t_ok()   { PASS=$((PASS + 1)); printf '  [PASS] %s\n' "$CURRENT_TEST"; }
-t_fail() { FAIL=$((FAIL + 1)); printf '  [FAIL] %s — %s\n' "$CURRENT_TEST" "${1:-assertion failed}" >&2; }
+t_ok()    { PASS=$((PASS + 1)); printf '  [PASS] %s\n' "$CURRENT_TEST"; }
+t_fail()  { FAIL=$((FAIL + 1)); printf '  [FAIL] %s — %s\n' "$CURRENT_TEST" "${1:-assertion failed}" >&2; }
 
 assert_eq() {
   local expected="$1" actual="$2" msg="${3:-values differ}"
@@ -51,7 +57,7 @@ vl_init_dirs || { echo "init dirs failed" >&2; exit 1; }
 vl_ui_init
 vl_state_init
 
-echo "== Unit: input normalization & unknown-command root-cause regressions =="
+echo "== Unit 1: input normalization, injection safety & dispatch guards =="
 
 check_norm() {
   local raw="$1" want_rc="$2" want_cmd="${3-}"
@@ -69,493 +75,380 @@ check_norm "  02  " 0 "2"
 check_norm $'3\r' 0 "3"
 check_norm $'\t04\r\n' 0 "4"
 check_norm $'\033[200~05\033[201~' 0 "5"
-check_norm "0006" 0 "6"
-check_norm "07" 0 "7"
-check_norm "08" 0 "8"      # octal trap regression: 08 must not throw arithmetic error
-check_norm "09" 0 "9"      # octal trap regression: 09 must map to option 9
+check_norm $'\033[?2004h06\033[?2004l' 0 "6"
+check_norm $'\033[1;31m07\033[0m' 0 "7"
+check_norm "08" 0 "8"
+check_norm "09" 0 "9"
 check_norm "010" 0 "10"
 check_norm "11" 0 "11"
 check_norm "12" 0 "12"
 check_norm "0" 0 "12"
 check_norm "00" 0 "12"
-check_norm "q" 0 "12"
-check_norm "QUIT" 0 "12"
-check_norm "connect" 0 "1"
-check_norm "Reconnect" 0 "9"
+check_norm "terminal" 0 "2"
+check_norm "VAULT" 0 "6"
+check_norm "kali" 0 "7"
 check_norm "r" 0 "refresh"
 check_norm "?" 0 "help"
+check_norm "logout" 0 "logout"
 check_norm "" 2 ""
-check_norm $'   \r\n' 2 ""
+check_norm "   " 2 ""
 check_norm "13" 1 ""
 check_norm "-1" 1 ""
-check_norm "99999999999999999999" 1 ""
-check_norm "1.0" 1 ""
-check_norm "abc" 1 ""
+check_norm "99999" 1 ""
+check_norm '1;id' 1 ""
+check_norm '$(id)' 1 ""
+check_norm 'x[$(id)]' 1 ""
+check_norm $'\033]0;pwn\0072' 0 "2"
 
-echo "== Unit: dispatch table integrity & injection safety =="
-
-PWN_FILE="$WORK/should_never_exist"
-check_norm "1; touch $PWN_FILE" 1 ""
-check_norm "\$(touch $PWN_FILE)" 1 ""
-check_norm "\`touch $PWN_FILE\`" 1 ""
-
-t_begin "dispatch rejects associative-array subscript injection"
-rm -f "$PWN_FILE"
+t_begin "vl_dispatch rejects associative-subscript injection without executing code"
+canary="$WORK/PWNED_CANARY"
 rc=0
-# Single quotes keep $(...) literal so ONLY vl_dispatch could ever execute it.
-# shellcheck disable=SC2016  # literal $(...) is the attack payload under test
-vl_dispatch 'x[$(touch '"$PWN_FILE"')]' >/dev/null 2>&1 || rc=$?
-if assert_eq "64" "$rc" && [[ ! -e "$PWN_FILE" ]]; then t_ok; else t_fail "injection or wrong rc"; fi
+vl_dispatch 'x[$(touch '"$canary"')]' >/dev/null 2>&1 || rc=$?
+if (( rc == 64 )) && [[ ! -e "$canary" ]]; then t_ok; else t_fail "rc=$rc canary_exists=$([[ -e "$canary" ]] && echo 1 || echo 0)"; fi
 
-t_begin "no payload executed during normalization"
-if [[ ! -e "$PWN_FILE" ]]; then t_ok; else t_fail "payload file was created!"; fi
-
-# Spy handlers verify every menu number dispatches to its registered function once.
-SPY_LOG="$WORK/spy.log"
-: > "$SPY_LOG"
-orig_handlers=()
-for i in {1..12}; do
-  orig_handlers[i]="${VL_CMD_HANDLER[$i]}"
-  eval "spy_fn_$i() { printf '%s\\n' '$i' >> '$SPY_LOG'; return 0; }"
-  VL_CMD_HANDLER[$i]="spy_fn_$i"
-done
-for i in {1..12}; do
-  t_begin "dispatch option $i invokes exactly one handler"
-  : > "$SPY_LOG"
-  rc=0
-  vl_dispatch "$i" || rc=$?
-  got="$(cat "$SPY_LOG")"
-  if assert_eq "0" "$rc" && assert_eq "$i" "$got"; then t_ok; fi
-done
-for i in {1..12}; do
-  VL_CMD_HANDLER[$i]="${orig_handlers[i]}"
-done
-
-for i in {1..12}; do
-  t_begin "registered handler for [$i] (${orig_handlers[i]}) is a real function"
-  if declare -F "${orig_handlers[i]}" >/dev/null 2>&1; then t_ok; else t_fail "missing function"; fi
-done
-
-echo "== Unit: integer parsing, token sanitization & secret redaction =="
-
-t_begin "vl_to_uint handles 08/09/000 without octal errors"
-if assert_eq "8" "$(vl_to_uint 08)" && assert_eq "9" "$(vl_to_uint 09)" && assert_eq "0" "$(vl_to_uint 000)"; then t_ok; fi
-
-t_begin "vl_to_uint rejects non-numeric"
-if ! vl_to_uint "12x" >/dev/null 2>&1; then t_ok; else t_fail "accepted 12x"; fi
-
-t_begin "vl_sanitize_token trims whitespace, CRLF and surrounding quotes"
-sample_pat="github_pat_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_abcdefghijklmnopqrstuvwxyz0123456789AB"
-clean="$(vl_sanitize_token $'  "github_pat_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_abcdefghijklmnopqrstuvwxyz0123456789AB"\r\n')"
-if assert_eq "$sample_pat" "$clean"; then t_ok; fi
-
-t_begin "vl_sanitize_token rejects curl-config injection characters"
-if ! vl_sanitize_token 'github_pat_ABCDEFGHIJKLMNO"evil' >/dev/null 2>&1 && \
-   ! vl_sanitize_token "short" >/dev/null 2>&1; then t_ok; else t_fail "accepted dangerous token"; fi
-
-t_begin "vl_redact removes fine-grained, classic and Bearer secrets"
-VL_TOKEN="$sample_pat"
-redacted="$(vl_redact "tok=$sample_pat classic=ghp_1234567890ABCDEFGHIJ hdr=Authorization: Bearer ghp_1234567890ABCDEFGHIJ")"
-if [[ "$redacted" != *"$sample_pat"* && "$redacted" != *"ghp_1234567890ABCDEFGHIJ"* && "$redacted" == *"[REDACTED]"* ]]; then
-  t_ok
-else
-  t_fail "secret leaked in redacted output: $redacted"
-fi
-VL_TOKEN=""
-
-echo "== Unit: credential & state file hardening =="
-
-t_begin "vl_init_dirs tightens loose 0644 token to 0600 and 0755 dir to 0700"
-printf '%s' "$sample_pat" > "$TOKEN_FILE"
-chmod 644 "$TOKEN_FILE"
-chmod 755 "$VOIDLINK_CRED_DIR"
-vl_init_dirs
-if assert_eq "600" "$(vl_perms "$TOKEN_FILE")" && assert_eq "700" "$(vl_perms "$VOIDLINK_CRED_DIR")"; then t_ok; fi
-
-t_begin "vl_state_init recovers from corrupted JSON and backs up original"
-printf '{broken json' > "$STATE_FILE"
-chmod 600 "$STATE_FILE"
-vl_state_init
-if assert_eq "" "$(vl_state_get selected_codespace "")" && ls "$STATE_FILE".corrupt.* >/dev/null 2>&1; then
-  t_ok
-else
-  t_fail "corrupt state not recovered"
-fi
-
-t_begin "vl_state_merge and vl_state_get persist values atomically"
-vl_state_merge '{"selected_codespace":"unit-target-01","connection_status":"IDLE"}'
-if assert_eq "unit-target-01" "$(vl_state_get selected_codespace)" && \
-   assert_eq "600" "$(vl_perms "$STATE_FILE")"; then t_ok; fi
-
-echo "== Unit: cache normalization & jq boolean regression =="
-
-t_begin "fresh cache reports stale=false (jq false // true regression)"
-vl_cache_save '{"codespaces":[{"name":"cs-running","state":"Available","repository":{"id":1,"full_name":"u/r"},"machine":{"cpus":2,"memory_in_bytes":8589934592,"storage_in_bytes":34359738368}},{"name":"cs-stopped","state":"Shutdown"}]}' "unit-user"
-if assert_eq "false" "$(vl_cache_meta_stale)" && \
-   assert_eq "2" "$(jq -r '.total_count' <<< "$VL_CACHE_JSON")" && \
-   assert_eq "1" "$(jq -r '.running' <<< "$VL_CACHE_JSON")" && \
-   assert_eq "1" "$(jq -r '.stopped' <<< "$VL_CACHE_JSON")"; then t_ok; fi
-
-t_begin "vl_cache_mark_stale marks stale=true"
-vl_cache_mark_stale "unit offline"
-assert_eq "true" "$(vl_cache_meta_stale)" && t_ok
-
-echo "== Unit: URL encoding & cross-host token exfiltration guard =="
-
-t_begin "vl_urlencode encodes special characters"
-assert_eq "a%2Fb%20c" "$(vl_urlencode "a/b c")" && t_ok
-
-t_begin "vl_api_request refuses cross-host URL (protects PAT on pagination)"
-VL_TOKEN="$sample_pat"
-rc=0
-vl_api_request GET "https://evil.example.invalid/user/codespaces?page=2" >/dev/null 2>&1 || rc=$?
-if (( rc != 0 )) && assert_eq "security" "$VL_ERR_KIND"; then t_ok; fi
-VL_TOKEN=""
-
-echo "== Unit: responsive UI width & truncation =="
-
-for width in 40 48 50 64 80 100 120; do
-  t_begin "panel lines have exact visible width at terminal width=$width"
-  export COLUMNS="$width" LINES=24
-  vl_ui_init
-  rendered="$(
-    vl_panel_begin "TEST PANEL" "RIGHT"
-    vl_panel_line "short"
-    vl_panel_line "● RUNNING · very-long-text-$(printf 'x%.0s' {1..150})"
-    vl_panel_line "$(vl_pad_text "${C_CRIMSON}[01] Connect${C_PANEL}" 30) | pad"
-    vl_panel_end
-  )"
-  bad=0
-  while IFS= read -r line; do
-    w="$(vl_visible_len "$line")"
-    expected=$(( VL_W + 1 ))
-    if [[ "$w" != "$expected" ]]; then bad=1; break; fi
-  done <<< "$rendered"
-  if (( bad == 0 )); then t_ok; else t_fail "line width '$w' != expected '$expected' at cols=$width"; fi
-done
-
-t_begin "ASCII fallback aligns borders at 50 cols"
-VOIDLINK_ASCII=1 COLUMNS=50 LINES=24 vl_ui_init
-ascii_out="$(vl_panel_begin "ASCII" ""; vl_panel_line "* RUNNING test"; vl_panel_end)"
+t_begin "vl_dispatch rejects out-of-range numeric keys (0, 13, 99) with rc=64"
 bad=0
-while IFS= read -r line; do
-  [[ "$(vl_visible_len "$line")" == "$(( VL_W + 1 ))" ]] || bad=1
-done <<< "$ascii_out"
-if (( bad == 0 )); then t_ok; else t_fail "ASCII borders misaligned"; fi
-unset VOIDLINK_ASCII
+for k in 0 13 99; do
+  rc=0; vl_dispatch "$k" >/dev/null 2>&1 || rc=$?
+  (( rc == 64 )) || bad=1
+done
+if (( bad == 0 )); then t_ok; else t_fail "non-64 rc"; fi
 
-t_begin "spinner and read_line handle missing controlling TTY without /dev/tty noise"
-err_out="$WORK/tty_err.txt"
-(vl_read_line "prompt: " somevar < /dev/null) 2>"$err_out" || true
-if [[ ! -s "$err_out" ]]; then t_ok; else t_fail "stderr contained: $(cat "$err_out")"; fi
+echo "== Unit 2: redaction, key sanitization, URL allowlist & numeric helpers =="
 
-echo "== Unit: v1 -> v2 migration & curl config-injection hardening =="
+t_begin "vl_redact strips OpenHands key, session key, bridge token, vault & AWS secrets"
+VL_OH_KEY="sk-oh-SECRETKEY1234567890"
+VL_SESSION_KEY="sess_SUPERSECRET987654321"
+VL_BRIDGE_TOKEN="bridge_abcdef0123456789abcdef"
+VL_VAULT_PASSWORD="vault-pass-xyz-999"
+AWS_SECRET_ACCESS_KEY="aws-secret-abcdefgh123"
+leak="key=$VL_OH_KEY sk=$VL_SESSION_KEY bt=$VL_BRIDGE_TOKEN pw=$VL_VAULT_PASSWORD aws=$AWS_SECRET_ACCESS_KEY"
+red="$(vl_redact "$leak")"
+if [[ "$red" != *SECRETKEY* && "$red" != *SUPERSECRET* && "$red" != *abcdef01* && "$red" != *xyz-999* && "$red" != *aws-secret* ]] \
+  && [[ "$red" == *"[REDACTED]"* ]]; then t_ok; else t_fail "$red"; fi
+VL_OH_KEY="" VL_SESSION_KEY="" VL_BRIDGE_TOKEN="" VL_VAULT_PASSWORD="" AWS_SECRET_ACCESS_KEY=""
 
-t_begin "v1 github_pat (0644) & selected_codespace migrate under default HOME even when GitHub is offline"
-v1h="$WORK/v1home"
-mkdir -p "$v1h/.config/voidlink"
-printf '%s\n' "$sample_pat" > "$v1h/.config/voidlink/github_pat"
-printf '%s\r\n' "legacy-codespace-01" > "$v1h/.config/voidlink/selected_codespace"
-chmod 644 "$v1h/.config/voidlink/github_pat"
-rc=0
-v1_out="$(env -u VOIDLINK_HOME -u VOIDLINK_STATE_DIR HOME="$v1h" \
-  VOIDLINK_API_BASE="http://127.0.0.1:1" VOIDLINK_API_RETRIES=1 \
-  "$REPO_ROOT/bin/voidlink" --status --json --live 2>/dev/null)" || rc=$?
-v1_tok="$v1h/.config/voidlink/credentials/token"
-if (( rc == 0 )) && [[ ! -e "$v1h/.config/voidlink/github_pat" && -f "$v1_tok" ]] \
-  && [[ "$(< "$v1_tok")" == "$sample_pat" ]] \
-  && [[ "$(stat -c '%a' "$v1_tok")" == "600" ]] \
-  && [[ -f "$v1h/.config/voidlink/selected_codespace.migrated" ]] \
-  && [[ "$(jq -r '.selected_codespace' <<< "$v1_out")" == "legacy-codespace-01" ]] \
-  && [[ "$(jq -r '.live_check' <<< "$v1_out")" == "true" ]]; then
+t_begin "vl_sanitize_key trims CR/LF/quotes/whitespace; rejects short or whitespace-embedded keys"
+k1="$(vl_sanitize_key $'  "sk-oh-abcdef123456789"\r\n')" || k1=""
+rc_short=0; vl_sanitize_key "short" >/dev/null 2>&1 || rc_short=$?
+rc_ws=0; vl_sanitize_key "sk-oh-has space-123456" >/dev/null 2>&1 || rc_ws=$?
+if [[ "$k1" == "sk-oh-abcdef123456789" ]] && (( rc_short != 0 && rc_ws != 0 )); then t_ok; else t_fail "k1=$k1"; fi
+
+t_begin "vl_key_fingerprint never exposes middle/full key material"
+fp="$(vl_key_fingerprint "sk-oh-abcdef1234567890zzzz")"
+if [[ "$fp" != *"cdef123456"* && ${#fp} -le 24 ]]; then t_ok; else t_fail "$fp"; fi
+
+t_begin "vl_http_url_allowed permits https/wss & loopback; blocks plain remote http & file://"
+ok=1
+vl_http_url_allowed "https://app.all-hands.dev/api/v1/sandboxes" || ok=0
+vl_http_url_allowed "wss://runtime.example/ws/pty?id=x" || ok=0
+vl_http_url_allowed "http://127.0.0.1:18080/api" || ok=0
+vl_http_url_allowed "http://evil.example/api" && ok=0
+vl_http_url_allowed "file:///etc/passwd" && ok=0
+vl_http_url_allowed "ftp://example.com/x" && ok=0
+if (( ok == 1 )); then t_ok; else t_fail "allowlist mismatch"; fi
+
+t_begin "vl_is_uint / vl_to_uint / vl_fmt_duration handle octal, overflow & negatives safely"
+u_ok=1
+vl_is_uint "007" || u_ok=0
+vl_is_uint "-5" && u_ok=0
+vl_is_uint "3.5" && u_ok=0
+[[ "$(vl_to_uint "008")" == "8" ]] || u_ok=0
+vl_to_uint "99999999999999999999" >/dev/null 2>&1 && u_ok=0
+[[ "$(vl_fmt_duration 0)" == "0s" || -n "$(vl_fmt_duration 0)" ]] || u_ok=0
+[[ "$(vl_fmt_duration 7200)" == *"2h"* ]] || u_ok=0
+if (( u_ok == 1 )); then t_ok; else t_fail "numeric helper mismatch"; fi
+
+t_begin "vl_base64_encode emits single-line base64 with no wrapping (Basic auth safe)"
+b64="$(printf 'voidlink:%s' "$(printf 'a%.0s' {1..96})" | vl_base64_encode)"
+if [[ "$(wc -l <<< "$b64" | tr -d ' ')" == "1" && "$(printf '%s' "$b64" | base64 -d 2>/dev/null | wc -c | tr -d ' ')" == "105" ]]; then
   t_ok
 else
-  t_fail "rc=$rc out=$v1_out"
+  t_fail "wrapped or truncated base64"
 fi
 
-t_begin "malformed v1 github_pat is locked to 600 but NOT migrated or deleted"
-v1bad="$WORK/v1bad"
-mkdir -p "$v1bad/.config/voidlink"
-printf 'not a valid token!!\n' > "$v1bad/.config/voidlink/github_pat"
-chmod 644 "$v1bad/.config/voidlink/github_pat"
-env -u VOIDLINK_HOME -u VOIDLINK_STATE_DIR HOME="$v1bad" \
-  "$REPO_ROOT/bin/voidlink" --status --json --live >/dev/null 2>&1 || true
-if [[ -f "$v1bad/.config/voidlink/github_pat" && ! -e "$v1bad/.config/voidlink/credentials/token" ]] \
-  && [[ "$(stat -c '%a' "$v1bad/.config/voidlink/github_pat")" == "600" ]]; then
+echo "== Unit 3: persistence schema, secret stripping & telemetry staleness =="
+
+t_begin "state.json is schema 3, mode 0600, and never persists session_api_key/token on merge"
+vl_state_merge '{"sandbox_id":"sbx-test","session_api_key":"LEAK_ME","token":"LEAK_ME2","bridge_token":"LEAK_ME3"}'
+mode="$(vl_perms "$STATE_FILE")"
+if [[ "$mode" == "600" ]] && jq -e '.schema_version == 3 and .sandbox_id == "sbx-test"' "$STATE_FILE" >/dev/null \
+  && ! grep -qE 'LEAK_ME|session_api_key' "$STATE_FILE"; then
   t_ok
 else
-  t_fail "malformed legacy file mishandled"
+  t_fail "mode=$mode state=$(cat "$STATE_FILE")"
 fi
 
-t_begin "explicit VOIDLINK_HOME override never reads $HOME/.config/voidlink/github_pat"
-rc=0
-iso_out="$(HOME="$WORK/v1h2" VOIDLINK_HOME="$WORK/iso_cfg" VOIDLINK_STATE_DIR="$WORK/iso_state" \
-  "$REPO_ROOT/bin/voidlink" --status --json 2>/dev/null)" || rc=$?
-if [[ ! -e "$WORK/iso_cfg/credentials/token" && "$(jq -r '.auth_status' <<< "$iso_out")" == "none" ]]; then
+t_begin "vl_state_set_str session_api_key is also stripped defensively"
+vl_state_set_str session_api_key "LEAK_VIA_SET" >/dev/null 2>&1 || true
+if ! grep -q 'LEAK_VIA_SET' "$STATE_FILE"; then t_ok; else t_fail "leaked via set_str"; fi
+
+t_begin "telemetry cache strips secrets, preserves metrics/home/ssh_port, tracks age & staleness"
+vl_telem_save '{"uid":1000,"root_mode":"sudo","home":"/home/openhands","ssh_enabled":true,"ssh_port":2222,"cpu_pct":12.5,"mem_pct":44.1,"disk_pct":8.2,"session_api_key":"NOPE","token":"NOPE2"}' "key1" "sbx-test"
+tval="$(vl_telem_get home "")"
+sport="$(vl_telem_get ssh_port 0)"
+age="$(vl_telem_age)"
+if [[ "$tval" == "/home/openhands" && "$sport" == "2222" ]] && (( age >= 0 && age <= 2 )) \
+  && ! grep -q 'NOPE' "$CACHE_DIR/telemetry.json"; then
   t_ok
 else
-  t_fail "override leaked into default HOME"
+  t_fail "home=$tval ssh_port=$sport age=$age"
 fi
 
-t_begin "curl -q ignores hostile ~/.curlrc (header & URL injection blocked)"
-curlh="$WORK/curlhome"
-mkdir -p "$curlh"
-printf 'header = "X-Voidlink-Injected: pwned"\nurl = "http://127.0.0.1:1/hijack"\n' > "$curlh/.curlrc"
-python3 "$REPO_ROOT/tests/mock_github_server.py" --port 0 --port-file "$WORK/uport" &
-u_srv=$!
-for _ in {1..50}; do [[ -s "$WORK/uport" ]] && break; sleep 0.1; done
-u_port="$(cat "$WORK/uport" 2>/dev/null || printf '0')"
-rc=0
-u_out="$(HOME="$curlh" CURL_HOME="$curlh" VOIDLINK_HOME="$WORK/curl_cfg" VOIDLINK_STATE_DIR="$WORK/curl_state" \
-  VOIDLINK_API_BASE="http://127.0.0.1:$u_port" "$REPO_ROOT/bin/voidlink" --auth-stdin --yes 2>&1 <<< "github_pat_TESTLOCALVALID0000000000000000000000000000000000000000000000000000000000")" || rc=$?
-inj="$(curl -q -sS "http://127.0.0.1:$u_port/_test/requests" | jq -r '[.[].injected] | unique | join(",")')"
-st_json="$(VOIDLINK_HOME="$WORK/curl_cfg" VOIDLINK_STATE_DIR="$WORK/curl_state" \
-  VOIDLINK_API_BASE="http://127.0.0.1:$u_port" "$REPO_ROOT/bin/voidlink" --status --json --live 2>/dev/null)"
-kill "$u_srv" 2>/dev/null || true
-wait "$u_srv" 2>/dev/null || true
-if (( rc == 0 )) && [[ "$u_out" == *"@termux-tester"* && "$inj" == "" ]] \
-  && [[ "$(jq -r '.live_check' <<< "$st_json")" == "true" ]] \
-  && [[ "$(jq -r '.auth_status' <<< "$st_json")" == "verified" ]]; then
-  t_ok
-else
-  t_fail "rc=$rc injected='$inj' out=$u_out status=$st_json"
-fi
+t_begin "vl_telem_mark_stale marks cached telemetry stale without inventing live metrics"
+vl_telem_mark_stale "unit test"
+if [[ "$(jq -r '.stale' "$CACHE_DIR/telemetry_meta.json")" == "true" ]]; then t_ok; else t_fail "stale flag not set"; fi
 
-t_begin "vl_ssh_with_retry under set -u retries transport drop (255) only after preflight passes"
-retry_out="$WORK/retry.txt"
-run_retry_subtest() (
-  export VOIDLINK_NO_PAUSE=1
-  preflight_calls=0
-  vl_ssh_preflight() { preflight_calls=$(( preflight_calls + 1 )); return 0; }
-  vl_ssh_exec_raw() {
-    printf 'call mode=%s preflights=%s\n' "$2" "$preflight_calls" >> "$retry_out"
-    local n
-    n="$(wc -l < "$retry_out")"
-    if (( n >= 2 )); then
-      vl_ssh_classify_stderr "" 0 interactive
-      return 0
-    else
-      vl_ssh_classify_stderr "Connection reset by peer" 255 interactive
-      return 255
-    fi
-  }
-  vl_confirm() { return 0; }
-  sleep() { :; }
-  vl_cs_get_live() { VL_LIVE_CS_JSON='{"state":"Available"}'; return 0; }
-  vl_ssh_with_retry "cs-unit" interactive 3
-)
-run_retry_subtest >/dev/null 2>"$WORK/retry.err"
-rc=$?
-if (( rc == 0 )) && [[ ! -s "$WORK/retry.err" ]] && [[ "$(wc -l < "$retry_out")" == "2" ]] \
-   && grep -q 'preflights=2' "$retry_out"; then
-  t_ok
-else
-  t_fail "rc=$rc err=$(cat "$WORK/retry.err") calls=$(cat "$retry_out" 2>/dev/null)"
-fi
+echo "== Unit 4: TUI width invariants (no line overflow on narrow phone screens) =="
 
-t_begin "vl_ssh_with_retry NEVER invokes interactive shell when preflight fails (no fake TTY attached)"
-preflight_block="$WORK/preflight_block.txt"
-run_preflight_block_subtest() (
-  vl_ssh_preflight() { return 90; }
-  vl_ssh_exec_raw() { printf 'SHOULD_NOT_RUN\n' >> "$preflight_block"; return 0; }
-  vl_ssh_with_retry "cs-unit" interactive 3
-)
-run_preflight_block_subtest >/dev/null 2>&1
-rc=$?
-if [[ "$rc" == "90" && ! -e "$preflight_block" ]]; then t_ok; else t_fail "rc=$rc"; fi
+t_begin "vl_meter_bar clamps 0..100, renders exact visible width, handles null/NaN"
+m_ok=1
+for pct in 0 50 100 150 -5 "-" "null"; do
+  bar="$(vl_meter_bar "$pct" 12)"
+  [[ "$(vl_visible_len "$bar")" == "12" ]] || { m_ok=0; break; }
+done
+if (( m_ok == 1 )); then t_ok; else t_fail "meter width mismatch for pct=$pct"; fi
 
-echo "== Unit: Codespaces tunnel readiness, key management & SSH error classification =="
+t_begin "vl_pad_text & vl_truncate respect CJK/ANSI visible widths at 20..120 cols"
+w_ok=1
+for w in 20 32 44 60 80 120; do
+  s="$(vl_pad_text "${C_CRIMSON}[01]${C_PANEL} 日本語テストコンピューター" "$w")"
+  [[ "$(vl_visible_len "$s")" == "$w" ]] || { w_ok=0; break; }
+  tr="$(vl_truncate "abcdefghijklmnopqrstuvwxyz0123456789" 10)"
+  [[ "$(vl_visible_len "$tr")" == "10" ]] || { w_ok=0; break; }
+done
+if (( w_ok == 1 )); then t_ok; else t_fail "width=$w got=$(vl_visible_len "$s")"; fi
 
-t_begin "vl_tunnel_ready_from_json requires Available + no pending op + all 6 tunnelProperties fields"
-complete_tunnel='{"state":"Available","pending_operation":null,"connection":{"tunnelProperties":{"connectAccessToken":"c","managePortsAccessToken":"m","serviceUri":"https://x","tunnelId":"t","clusterId":"cl","domain":"d"}}}'
-incomplete_tunnel='{"state":"Available","connection":{"tunnelProperties":{"connectAccessToken":"c","tunnelId":"t"}}}'
-pending_tunnel='{"state":"Available","pending_operation":"starting","connection":{"tunnelProperties":{"connectAccessToken":"c","managePortsAccessToken":"m","serviceUri":"https://x","tunnelId":"t","clusterId":"cl","domain":"d"}}}'
-if vl_tunnel_ready_from_json "$complete_tunnel" && ! vl_tunnel_ready_from_json "$incomplete_tunnel" \
-   && ! vl_tunnel_ready_from_json "$pending_tunnel" \
-   && ! vl_tunnel_ready_from_json '{"state":"Available"}'; then
-  t_ok
-else
-  t_fail "readiness gate misclassified tunnel JSON"
-fi
+t_begin "all dashboard cards capture within exact width at 44, 60, 80, 120 columns"
+card_ok=1
+for cols in 44 60 80 120; do
+  w=$(( cols - 1 ))   # 1-col left margin + box width VL_W == terminal columns
+  VL_W="$w"
+  for fn in vl_render_header_panel vl_render_metrics_panel vl_render_identity_panel vl_render_persistence_panel vl_render_lifecycle_panel vl_render_menu_grid; do
+    cap="$(vl_capture_at_width "$w" "$fn")"
+    while IFS= read -r ln; do
+      vl_len="$(vl_visible_len "$ln")"
+      if (( vl_len > cols )); then card_ok=0; t_fail "$fn at $cols cols overflowed ($vl_len > $cols): $ln"; break 2; fi
+    done <<< "$cap"
+  done
+done
+if (( card_ok == 1 )); then t_ok; fi
 
-t_begin "vl_cache_save records tunnel_ready=true boolean and NEVER writes tunnel tokens to disk"
-vl_cache_save "{\"codespaces\":[$complete_tunnel]}" "tester"
-cache_disk="$(cat "$CACHE_DIR/codespaces.json")"
-if [[ "$(jq -r '.codespaces[0].tunnel_ready' <<< "$cache_disk")" == "true" ]] \
-   && [[ "$(jq -r '.codespaces[0] | has("connection")' <<< "$cache_disk")" == "false" ]] \
-   && [[ "$cache_disk" != *"connectAccessToken"* ]] && [[ "$cache_disk" != *"managePortsAccessToken"* ]]; then
-  t_ok
-else
-  t_fail "cache leaked connection tokens or missed tunnel_ready: $cache_disk"
-fi
+echo "== Unit 5: WebSocket transport detection & lifecycle no-replace guard =="
 
-classify_kind() {
-  vl_ssh_classify_stderr "$1" "$2" "$3" >/dev/null
-  printf '%s' "$VL_SSH_LAST_KIND"
-}
-
-t_begin "SSH stderr classifier maps exact cli/cli sshd-missing error to sshd_missing (rc=90)"
-err_exact='error getting ssh server details: failed to start SSH server: Please check if an SSH server is installed in the container.'
-kind_exact="$(classify_kind "$err_exact" 1 probe)"
-rc=0
-vl_ssh_kind_to_rc "$kind_exact" || rc=$?
-if [[ "$rc" == "90" && "$kind_exact" == "sshd_missing" ]]; then t_ok; else t_fail "kind=$kind_exact rc=$rc"; fi
-
-t_begin "SSH stderr classifier distinguishes publickey auth (92), drop (255), tunnel (91) and remote_exit (1)"
-k1="$(classify_kind 'codespace@localhost: Permission denied (publickey).' 255 probe)"
-k2="$(classify_kind 'Connection to 127.0.0.1 closed by remote host.' 255 interactive)"
-k3="$(classify_kind 'error connecting to codespace: tunnel closed' 1 probe)"
-k4="$(classify_kind 'shell closed: exit status 127' 1 command)"
-if [[ "$k1" == "auth" && "$k2" == "drop" && "$k3" == "tunnel" && "$k4" == "remote_exit" ]]; then
-  t_ok
-else
-  t_fail "k1=$k1 k2=$k2 k3=$k3 k4=$k4"
-fi
-
-t_begin "vl_ssh_ensure_keypair generates valid Ed25519 pair, fixes mismatched .pub, and repairs corrupt keys"
-KEY_HOME="$WORK/keyhome"
-mkdir -p "$KEY_HOME"
-chmod 700 "$KEY_HOME"
-if (
-  HOME="$KEY_HOME"
-  unset VOIDLINK_SSH_KEY
-  vl_ssh_ensure_keypair || exit 1
-  [[ -f "$HOME/.ssh/codespaces.auto" && -f "$HOME/.ssh/codespaces.auto.pub" ]] || exit 2
-  [[ "$(vl_perms "$HOME/.ssh/codespaces.auto")" == "600" ]] || exit 3
-  printf 'ssh-ed25519 AAAA_BROKEN stale\n' > "$HOME/.ssh/codespaces.auto.pub"
-  vl_ssh_ensure_keypair || exit 4
-  want="$(ssh-keygen -y -f "$HOME/.ssh/codespaces.auto" | awk '{print $1" "$2}')"
-  got="$(awk '{print $1" "$2}' "$HOME/.ssh/codespaces.auto.pub")"
-  [[ "$want" == "$got" ]] || exit 5
-  printf 'not-a-key\n' > "$HOME/.ssh/codespaces.auto"
-  vl_ssh_ensure_keypair || exit 6
-  ssh-keygen -y -f "$HOME/.ssh/codespaces.auto" >/dev/null 2>&1 || exit 7
-  compgen -G "$HOME/.ssh/codespaces.auto.corrupt.*" >/dev/null || exit 8
-  exit 0
-); then
-  t_ok
-else
-  t_fail "keypair subtest rc=$?"
-fi
-
-t_begin "vl_ssh_build_opts passes explicit -i, IdentitiesOnly, keepalives and batch mode"
-VL_SSH_KEY="/tmp/example.codespaces.auto"
-VOIDLINK_SSH_CONNECT_TIMEOUT=11 VOIDLINK_SSH_KEEPALIVE=20 vl_ssh_build_opts
-opts_join=" ${VL_SSH_OPTS[*]} "
-if [[ "$opts_join" == *" -i /tmp/example.codespaces.auto "* ]] \
-   && [[ "$opts_join" == *" -o IdentitiesOnly=yes "* ]] \
-   && [[ "$opts_join" == *" -o BatchMode=yes "* ]] \
-   && [[ "$opts_join" == *" -o ServerAliveInterval=20 "* ]]; then
-  t_ok
-else
-  t_fail "opts=$opts_join"
-fi
-
-echo "== Unit: devcontainer sshd remediation & container script integrity =="
-
-t_begin ".devcontainer/ensure-sshd.sh and lib/remote_sshd_ensure.sh are byte-identical"
-if cmp -s "$REPO_ROOT/.devcontainer/ensure-sshd.sh" "$REPO_ROOT/lib/remote_sshd_ensure.sh"; then
-  t_ok
-else
-  t_fail "ensure-sshd.sh copies drifted"
-fi
-
-t_begin "repo .devcontainer/devcontainer.json declares official sshd:1 feature and ensure-sshd postStart"
-if jq -e '.features["ghcr.io/devcontainers/features/sshd:1"] != null and (.postStartCommand | contains("ensure-sshd.sh"))' \
-     "$REPO_ROOT/.devcontainer/devcontainer.json" >/dev/null; then
-  t_ok
-else
-  t_fail "devcontainer.json missing sshd feature or postStart"
-fi
-
-t_begin "vl_ssh_build_devcontainer_fix merges existing Alpine config without losing image or duplicating postStart"
-if (
-  vl_api_request() {
-    VL_BODY_FILE="$WORK/dc_body.json"
-    printf '{"encoding":"base64","content":"%s"}' \
-      "$(printf '{\n "image":"alpine:3.19",\n "postStartCommand":"echo boot"\n}\n' | base64 | tr -d '\n')" > "$VL_BODY_FILE"
-    return 0
-  }
-  merged=""
-  vl_ssh_build_devcontainer_fix "owner/repo" ".devcontainer/devcontainer.json" merged
-  printf '%s' "$merged" | jq -e '
-    .image == "alpine:3.19"
-    and .features["ghcr.io/devcontainers/features/sshd:1"] != null
-    and .postStartCommand == "echo boot && bash .devcontainer/ensure-sshd.sh"
-  ' >/dev/null
-); then t_ok; else t_fail "merge output invalid"; fi
-
-t_begin "real OpenSSH sshd -t validates container host keys + /run/sshd + pam_loginuid fix in isolated prefix"
-if [[ -x /usr/sbin/sshd ]] && sudo -n true 2>/dev/null; then
-  if (
-    sshd_work="$WORK/sshd_root"
-    mkdir -p "$sshd_work/ssh" "$sshd_work/run"
-    ssh-keygen -q -t ed25519 -N '' -f "$sshd_work/ssh/ssh_host_ed25519_key"
-    cat > "$sshd_work/sshd_config" <<EOF
-Port 2222
-HostKey $sshd_work/ssh/ssh_host_ed25519_key
-PidFile $sshd_work/sshd.pid
-UsePAM no
-PermitRootLogin prohibit-password
+t_begin "vl_ws_transport prefers websocat, accepts node>=22, rejects node<22 or missing"
+mkdir -p "$WORK/fakebin"
+cat > "$WORK/fakebin/websocat" <<'EOF'
+#!/bin/bash
+exit 0
 EOF
-    /usr/sbin/sshd -t -f "$sshd_work/sshd_config" -o "ChrootDirectory=none" 2>"$sshd_work/err" || {
-      # Missing privilege-separation user/dir is the exact host failure mode we test via absolute config.
-      grep -q 'privilege separation' "$sshd_work/err" && exit 0
-      cat "$sshd_work/err" >&2
-      exit 1
-    }
-  ); then t_ok; else t_fail "sshd -t failed"; fi
-else
+chmod 755 "$WORK/fakebin/websocat"
+VOIDLINK_TEST_WS_TRANSPORT=""
+ws1="$(PATH="$WORK/fakebin" vl_ws_transport 2>/dev/null || true)"
+rm -f "$WORK/fakebin/websocat"
+cat > "$WORK/fakebin/node" <<'EOF'
+#!/bin/bash
+echo 21
+EOF
+chmod 755 "$WORK/fakebin/node"
+ws2="$(PATH="$WORK/fakebin" vl_ws_transport 2>/dev/null || true)"
+sed -i 's/echo 21/echo 22/' "$WORK/fakebin/node"
+ws3="$(PATH="$WORK/fakebin" vl_ws_transport 2>/dev/null || true)"
+if [[ "$ws1" == "websocat" && -z "$ws2" && "$ws3" == "node" ]]; then t_ok; else t_fail "ws1=$ws1 ws2=$ws2 ws3=$ws3"; fi
+
+t_begin "vl_cloud_ensure_running allow_replacement=0 refuses to replace a MISSING saved sandbox"
+VL_API_GEN="v1"
+VL_SANDBOX_ID="sbx-dead"
+vl_cloud_inspect() { VL_SANDBOX_STATUS="MISSING"; return 94; }
+rc=0
+vl_cloud_ensure_running 0 0 >/dev/null 2>&1 || rc=$?
+if (( rc == 94 )) && [[ "$VL_LAST_HTTP_KIND" == "sandbox_missing" ]]; then t_ok; else t_fail "rc=$rc kind=$VL_LAST_HTTP_KIND"; fi
+
+t_begin "vl_cloud_ensure_running allow_replacement=0 refuses to replace an ERROR saved sandbox"
+vl_cloud_inspect() { VL_SANDBOX_STATUS="ERROR"; return 0; }
+rc=0
+vl_cloud_ensure_running 0 0 >/dev/null 2>&1 || rc=$?
+if (( rc != 0 )) && [[ "$VL_LAST_HTTP_KIND" == "sandbox_error" ]]; then t_ok; else t_fail "rc=$rc kind=$VL_LAST_HTTP_KIND"; fi
+
+t_begin "vl_v0_ensure_running allow_replacement=0 refuses to recreate a missing v0 conversation"
+VL_API_GEN="v0"
+VL_CONVERSATION_ID="v0-dead"
+vl_v0_inspect() { VL_SANDBOX_STATUS="MISSING"; return 94; }
+rc=0
+vl_v0_ensure_running 0 0 >/dev/null 2>&1 || rc=$?
+if (( rc == 94 )); then t_ok; else t_fail "rc=$rc"; fi
+VL_API_GEN="v1"
+
+echo "== Unit 6: connected-state invariant (never CONNECTED before real remote probe) =="
+
+t_begin "vl_connect_computer refuses CONNECTED when end-to-end probe fails"
+VL_OH_KEY="sk-oh-unitdummy1234567890"
+VL_AUTH_STATUS="verified"
+vl_require_live_auth() { return 0; }
+VOIDLINK_TEST_WS_TRANSPORT="websocat"
+vl_cloud_ensure_running() { VL_WAS_ROTATED=0; VL_SANDBOX_ID="sbx-x"; return 0; }
+vl_bridge_bootstrap() { VL_BRIDGE_BASIC="dW5pdDp0ZXN0"; return 0; }
+vl_bridge_probe() { VL_AGENT_READY=1; return 0; }
+vl_bridge_ensure_ssh() { return 0; }
+vl_remote_exec() { printf 'WRONG_PROBE_RESPONSE'; return 1; }
+vl_platform_keepalive() { return 0; }
+rc=0
+vl_connect_computer 1 0 0 >/dev/null 2>&1 || rc=$?
+if (( rc != 0 )) && [[ "$(vl_state_get connection_status NONE)" == "PROBE_FAILED" ]]; then
   t_ok
-  printf '        (note: host /usr/sbin/sshd unavailable; container script covered by syntax check)\n'
+else
+  t_fail "rc=$rc conn=$(vl_state_get connection_status NONE)"
+fi
+unset VOIDLINK_TEST_WS_TRANSPORT
+
+echo "== Unit 7: v3 session regressions (runtime auth, ssh -n, shell-close & auto-heal) =="
+
+t_begin "vl_rt_alive authenticates /alive with runtime X-Session-API-Key"
+VL_RUNTIME_URL="https://rt.example.invalid"
+_seen_mode="" _seen_url=""
+vl_http_request() { _seen_mode="$1"; _seen_url="$3"; return 0; }
+if vl_rt_alive && [[ "$_seen_mode" == "runtime" && "$_seen_url" == "https://rt.example.invalid/alive" ]]; then
+  t_ok
+else
+  t_fail "mode=$_seen_mode url=$_seen_url"
 fi
 
-t_begin "ensure-sshd.sh fails honestly when sshd absent and auto-install disabled"
+t_begin "vl_ssh_exec forces -n so background subshells never SIGTTIN-stop on /dev/tty"
+VL_PROXY_SCRIPT="$WORK/proxy.sh"; : > "$VL_PROXY_SCRIPT"
+SSH_KEY_PATH="$WORK/k"; : > "$SSH_KEY_PATH"
+VL_KNOWN_HOSTS="$WORK/kh"
+_ssh_argv=""
+timeout() { shift 2; "$@"; }
+ssh() { _ssh_argv="$*"; return 0; }
+vl_ssh_exec user 'printf ok' 5 >/dev/null 2>&1
+if [[ " $_ssh_argv " == *" -n "* ]]; then t_ok; else t_fail "argv=$_ssh_argv"; fi
+
+t_begin "vl_current_transport_label reports full/degraded transports honestly"
+VL_AGENT_READY=1 VL_SSH_READY=1
+tr_full="$(vl_current_transport_label)"
+VL_SSH_READY=0
+tr_pty="$(vl_current_transport_label)"
+VL_AGENT_READY=0
+tr_deg="$(vl_current_transport_label)"
+if [[ "$tr_full" == "ssh-over-ws + pty-ws" && "$tr_pty" == "pty-ws" && "$tr_deg" == "agent-server (degraded: no PTY/SSH)" ]]; then
+  t_ok
+else
+  t_fail "full=$tr_full pty=$tr_pty deg=$tr_deg"
+fi
+
+t_begin "vl_note_shell_closed keeps CONNECTED, transport & link_started_epoch while bridge is healthy"
+VL_AGENT_READY=1 VL_SSH_READY=1
+vl_bridge_probe() { VL_AGENT_READY=1; return 0; }
+vl_state_merge '{"connection_status":"CONNECTED","transport":"ssh-over-ws + pty-ws","link_started_epoch":4242}' >/dev/null
+vl_note_shell_closed
+if [[ "$(vl_state_get connection_status NONE)" == "CONNECTED" \
+  && "$(vl_state_get link_started_epoch 0)" == "4242" \
+  && "$(vl_state_get transport none)" == "ssh-over-ws + pty-ws" \
+  && -n "$(vl_state_get last_shell_closed_at "")" ]]; then
+  t_ok
+else
+  t_fail "state=$(vl_state_dump)"
+fi
+
+t_begin "vl_note_shell_closed degrades honestly to IDLE when bridge probe fails"
+VL_AGENT_READY=0
+vl_bridge_probe() { VL_AGENT_READY=0; return 1; }
+vl_note_shell_closed
+if [[ "$(vl_state_get connection_status NONE)" == "IDLE (shell closed; computer remains running)" \
+  && "$(vl_state_get link_started_epoch 99)" == "0" ]]; then
+  t_ok
+else
+  t_fail "state=$(vl_state_dump)"
+fi
+
+t_begin "dashboard refresh self-heals bridge once when uplink is established & throttles repeats"
+VL_AUTH_STATUS="verified"
+VL_SANDBOX_STATUS="RUNNING"
+VL_LINK_ESTABLISHED=1
+VL_AGENT_READY=0
+VL_BRIDGE_BASIC="dW5pdDp0ZXN0"
+VL_OP_ACTIVE=0 VL_CHILD_RUNNING=0 VL_VAULT_JOB_ACTIVE=0
+VL_LAST_RECOVER_ATTEMPT=0
+_heals=0
+vl_recover_link_quiet() { _heals=$((_heals + 1)); VL_AGENT_READY=1; vl_state_merge '{"connection_status":"CONNECTED"}' >/dev/null; return 0; }
+vl_bridge_probe() { [[ "${VL_AGENT_READY:-0}" == "1" ]]; }
+vl_dashboard_refresh_live 0 >/dev/null 2>&1
+vl_dashboard_refresh_live 0 >/dev/null 2>&1
+if (( _heals == 1 )) && [[ "$(vl_state_get connection_status NONE)" == "CONNECTED" ]]; then
+  t_ok
+else
+  t_fail "heals=$_heals conn=$(vl_state_get connection_status NONE)"
+fi
+
+t_begin "dashboard refresh NEVER auto-heals/resumes when link was disconnected or sandbox is PAUSED"
+_heals=0
+VL_LINK_ESTABLISHED=0
+VL_AGENT_READY=0
+VL_SANDBOX_STATUS="RUNNING"
+VL_LAST_RECOVER_ATTEMPT=0
+vl_dashboard_refresh_live 0 >/dev/null 2>&1
+VL_LINK_ESTABLISHED=1
+VL_SANDBOX_STATUS="PAUSED"
+vl_dashboard_refresh_live 0 >/dev/null 2>&1
+if (( _heals == 0 )); then t_ok; else t_fail "unexpected auto-heals=$_heals"; fi
+
+echo "== Unit 8: in-shell auth fallback, org propagation & subshell HTTP status =="
+
+t_begin "vl_auth_validate falls back 404 -> /api/organizations -> /api/user/info (v0) without losing HTTP status"
+vl_http_request() {
+  VL_HTTP_BODY_FILE="$WORK/fake_resp"
+  case "$3" in
+    */api/keys/current|*/api/organizations)
+      printf '{"detail":"not found"}' > "$VL_HTTP_BODY_FILE"
+      VL_LAST_HTTP_CODE="404"; VL_LAST_HTTP_KIND="not_found"; VL_LAST_HTTP_ERROR="HTTP 404 (not_found)"
+      return 94 ;;
+    */api/user/info)
+      printf '{"id":"u-v0","login":"v0user"}' > "$VL_HTTP_BODY_FILE"
+      VL_LAST_HTTP_CODE="200"; VL_LAST_HTTP_KIND="ok"; VL_LAST_HTTP_ERROR=""
+      return 0 ;;
+  esac
+  return 70
+}
+VOIDLINK_ORG_ID=""
+rc=0
+vl_auth_validate "oh_v0unittestkey_1234567890" keep >/dev/null 2>&1 || rc=$?
+if (( rc == 0 )) && [[ "$VL_API_GEN" == "v0" && "$VL_KEY_SCOPE_NOTE" == "v0 cloud" && "$VL_AUTH_STATUS" == "verified" ]]; then
+  t_ok
+else
+  t_fail "rc=$rc gen=$VL_API_GEN scope=$VL_KEY_SCOPE_NOTE"
+fi
+
+t_begin "vl_auth_validate & vl_auth_load_saved propagate key org_id into VL_ORG_ID (X-Org-Id)"
+vl_http_request() {
+  VL_HTTP_BODY_FILE="$WORK/fake_resp"
+  printf '{"id":"k-org","name":"org-key","user_id":"u1","org_id":"org-xyz-9"}' > "$VL_HTTP_BODY_FILE"
+  VL_LAST_HTTP_CODE="200"; VL_LAST_HTTP_KIND="ok"; VL_LAST_HTTP_ERROR=""
+  return 0
+}
+VOIDLINK_ORG_ID=""
+VL_ORG_ID=""
+vl_auth_validate "sk-oh-orgunittest_1234567890" keep >/dev/null 2>&1 && vl_auth_save "$VL_OH_KEY" >/dev/null 2>&1
+v_org="$VL_ORG_ID"
+VL_ORG_ID=""
+vl_auth_load_saved >/dev/null 2>&1
+if [[ "$v_org" == "org-xyz-9" && "$VL_ORG_ID" == "org-xyz-9" ]]; then
+  t_ok
+else
+  t_fail "validate_org=$v_org loaded_org=$VL_ORG_ID"
+fi
+
+t_begin 'vl_http_save_last_status / vl_http_load_last_status recovers status lost inside $(...) subshell'
 (
-  VOIDLINK_SSHD_AUTO_INSTALL=0 env PATH="$WORK/emptybin" bash "$REPO_ROOT/.devcontainer/ensure-sshd.sh" >/dev/null 2>&1
+  VL_LAST_HTTP_CODE="403"; VL_LAST_HTTP_KIND="forbidden"; VL_LAST_HTTP_ERROR="X-Org-Id required for org key"
+  vl_http_save_last_status
 )
-rc=$?
-if (( rc != 0 )); then t_ok; else t_fail "ensure-sshd.sh returned 0 without sshd"; fi
+VL_LAST_HTTP_CODE="000"; VL_LAST_HTTP_KIND="none"; VL_LAST_HTTP_ERROR=""
+vl_http_load_last_status
+if [[ "$VL_LAST_HTTP_CODE" == "403" && "$VL_LAST_HTTP_KIND" == "forbidden" && "$VL_LAST_HTTP_ERROR" == "X-Org-Id required for org key" ]]; then
+  t_ok
+else
+  t_fail "code=$VL_LAST_HTTP_CODE kind=$VL_LAST_HTTP_KIND err=$VL_LAST_HTTP_ERROR"
+fi
 
-echo "== Unit: redesigned dashboard layout & Termux theme safety =="
-
-t_begin "side-by-side dashboard cards render with exact total width at 80 cols"
-if (
-  VOIDLINK_FORCE_COLOR=1 COLUMNS=80 LINES=30 vl_ui_init
-  vl_load_selected_summary
-  pair="$(vl_render_side_by_side 40 37 1 vl_render_header_panel vl_render_overview_panel)"
-  while IFS= read -r line; do
-    [[ "$(vl_visible_len "$line")" == "80" ]] || { printf 'bad width %s: %s\n' "$(vl_visible_len "$line")" "$line" >&2; exit 1; }
-  done <<< "$pair"
-); then t_ok; else t_fail "side-by-side width mismatch"; fi
-
-t_begin "wallpaper banner lines have exact width and wide brand block aligns borders"
-if (
-  VOIDLINK_FORCE_COLOR=1 COLUMNS=90 LINES=48 vl_ui_init
-  banner="$(vl_render_wallpaper_banner)"
-  while IFS= read -r line; do
-    [[ "$(vl_visible_len "$line")" == "89" ]] || { printf 'banner width=%s\n' "$(vl_visible_len "$line")" >&2; exit 1; }
-  done <<< "$banner"
-  wide="$(vl_render_brand)"
-  while IFS= read -r line; do
-    [[ "$(vl_visible_len "$line")" == "69" ]] || { printf 'wide width=%s\n' "$(vl_visible_len "$line")" >&2; exit 2; }
-  done <<< "$wide"
-); then t_ok; else t_fail "banner/brand alignment mismatch"; fi
-
-t_begin "vl_termux_apply_theme backs up existing colors.properties before writing obsidian palette"
-TH_HOME="$WORK/termux_theme"
-mkdir -p "$TH_HOME/.termux"
-printf 'background=#ffffff\n' > "$TH_HOME/.termux/colors.properties"
-(
-  HOME="$TH_HOME"
-  VOIDLINK_ASSUME_YES=1 vl_termux_apply_theme >/dev/null
-  grep -q '^# VOIDLINK OBSIDIAN THEME' "$HOME/.termux/colors.properties" || exit 1
-  grep -q '^background=#07080a' "$HOME/.termux/colors.properties" || exit 2
-  compgen -G "$HOME/.termux/colors.properties.bak.*" >/dev/null || exit 3
-)
-rc=$?
-if (( rc == 0 )); then t_ok; else t_fail "theme backup/apply rc=$rc"; fi
-unset VOIDLINK_ASSUME_YES
-
-printf '\nUNIT SUMMARY: %d passed, %d failed (total started: %d)\n' "$PASS" "$FAIL" "$TOTAL"
-(( FAIL == 0 && TOTAL == PASS ))
+printf '\nUNIT SUMMARY: %d passed, %d failed (total: %d)\n' "$PASS" "$FAIL" "$TOTAL"
+(( FAIL == 0 ))

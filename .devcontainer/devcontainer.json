@@ -1,9 +1,0 @@
-{
-  "name": "VOIDLINK Dev (SSH-enabled)",
-  "image": "mcr.microsoft.com/devcontainers/base:ubuntu",
-  "features": {
-    "ghcr.io/devcontainers/features/sshd:1": {}
-  },
-  "postStartCommand": "bash .devcontainer/ensure-sshd.sh",
-  "remoteUser": "vscode"
-}

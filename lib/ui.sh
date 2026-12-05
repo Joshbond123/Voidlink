@@ -254,7 +254,7 @@ vl_panel_line() {
 vl_kv() {
   local key="$1" val="$2" kcolor="${3:-$C_MUTED}" vcolor="${4:-$C_TEXT}"
   local plain_key="$key" pad
-  pad=$(( 9 - ${#plain_key} ))
+  pad=$(( 12 - ${#plain_key} ))
   (( pad < 1 )) && pad=1
   vl_panel_line "${kcolor}${key}${C_PANEL}$(vl_repeat ' ' "$pad")${vcolor}${val}${C_PANEL}"
 }
@@ -304,7 +304,7 @@ vl_render_wallpaper_banner() {
     if (( r == 1 )); then
       # Center the brand lockup inside the wallpaper band.
       local lockup="  VOIDLINK  "
-      local tag="SECURE CODESPACES UPLINK"
+      local tag="OPENHANDS SANDBOX UPLINK"
       (( VL_COLS < 68 )) && tag="SECURE UPLINK"
       local right_tag="v${VOIDLINK_VERSION} "
       local lp="  ${C_CRIMSON}${C_BOLD}${G_SCAN}${G_SCAN}${C_RESET}${C_BRIGHT}${C_BOLD} VOIDLINK ${C_RESET}${C_BORDER}${G_DV}${C_RESET} ${C_ICE}${tag}${C_RESET}"
@@ -440,12 +440,12 @@ vl_render_brand() {
         row_txt="$(vl_pad_text " ${C_CRIMSON}${C_BOLD}${li}" 66)"
         printf ' %b%s%b%s%b%s\n' "$C_GLOW" "$G_DV" "$C_PANEL" "$row_txt" "$C_GLOW" "$G_DV$C_RESET"
       else
-        row_txt="$(vl_pad_text " ${C_CRIMSON}${C_BOLD}VOIDLINK${C_PANEL} ${C_ICE}// SECURE CODESPACES UPLINK" 66)"
+        row_txt="$(vl_pad_text " ${C_CRIMSON}${C_BOLD}VOIDLINK${C_PANEL} ${C_ICE}// OPENHANDS SANDBOX UPLINK" 66)"
         printf ' %b%s%b%s%b%s\n' "$C_GLOW" "$G_DV" "$C_PANEL" "$row_txt" "$C_GLOW" "$G_DV$C_RESET"
         break
       fi
     done
-    local tag_txt=" ${C_ICE}REMOTE CYBERSECURITY OPERATIONS TERMINAL${C_PANEL} ${C_MUTED}[v${VOIDLINK_VERSION}]"
+    local tag_txt=" ${C_ICE}OPENHANDS REMOTE COMPUTER CONTROLLER ${C_PANEL} ${C_MUTED}[v${VOIDLINK_VERSION}]"
     row_txt="$(vl_pad_text "$tag_txt" 66)"
     printf ' %b%s%b%s%b%s\n' "$C_GLOW" "$G_DV" "$C_PANEL" "$row_txt" "$C_GLOW" "$G_DV$C_RESET"
     printf ' %b%s%s%s%b\n' "$C_GLOW" "$G_DBL" "$(vl_repeat "$G_DH" 66)" "$G_DBR" "$C_RESET"
@@ -454,14 +454,32 @@ vl_render_brand() {
 
 vl_state_badge() {
   local state="${1:-Unknown}"
-  case "$state" in
-    Available|Running) printf '%b%s%s RUNNING%b' "$C_OK" "$G_DOT_ON" "" "$C_PANEL" ;;
-    Shutdown|Stopped)  printf '%b%s STOPPED%b' "$C_MUTED" "$G_DOT_OFF" "$C_PANEL" ;;
-    Starting|Provisioning|Queued|Created|Awaiting|Rebuilding|Exporting|Stopping)
+  case "${state^^}" in
+    RUNNING|CONNECTED) printf '%b%s RUNNING%b' "$C_OK" "$G_DOT_ON" "$C_PANEL" ;;
+    PAUSED|STOPPED)    printf '%b%s PAUSED%b' "$C_MUTED" "$G_DOT_OFF" "$C_PANEL" ;;
+    STARTING|PROVISIONING*|RESUMING|WORKING|WAITING_FOR_SANDBOX|RESTORING)
       printf '%b%s %s%b' "$C_WARN" "$G_DOT_ON" "${state^^}" "$C_PANEL" ;;
-    NONE|"")           printf '%b%s NO TARGET%b' "$C_MUTED" "$G_DOT_OFF" "$C_PANEL" ;;
-    *)                 printf '%b%s %s%b' "$C_EMBER" "$G_DOT_ON" "${state^^}" "$C_PANEL" ;;
+    ERROR|MISSING|FAILED|*UNREACHABLE*|PROBE_FAILED)
+      printf '%b%s %s%b' "$C_CRIMSON" "$G_DOT_OFF" "${state^^}" "$C_PANEL" ;;
+    NONE|"")           printf '%b%s NO COMPUTER%b' "$C_MUTED" "$G_DOT_OFF" "$C_PANEL" ;;
+    *)                 printf '%b%s %s%b' "$C_ICE" "$G_DOT_OFF" "${state^^}" "$C_PANEL" ;;
   esac
+}
+
+vl_meter_bar() {
+  local pct="${1:-0}" width="${2:-14}" color="${3:-$C_CRIMSON}" filled empty i out=""
+  if [[ ! "$pct" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    printf '%b%s%b' "$C_MUTED" "$(vl_repeat '─' "$width")" "$C_PANEL"
+    return 0
+  fi
+  local ipct="${pct%%.*}"
+  (( ipct > 100 )) && ipct=100
+  filled=$(( ipct * width / 100 ))
+  empty=$(( width - filled ))
+  local fch="█" ech="░"
+  (( VL_UTF8 )) || { fch="#"; ech="-"; }
+  (( ipct >= 85 )) && color="$C_CRIMSON"
+  printf '%b%s%b%s%b' "$color" "$(vl_repeat "$fch" "$filled")" "$C_GLOW" "$(vl_repeat "$ech" "$empty")" "$C_PANEL"
 }
 
 vl_notify() {
@@ -475,7 +493,11 @@ vl_notify() {
     ERROR) tag="FAIL"; color="$C_CRIMSON" ;;
     *)     tag="INFO"; color="$C_EMBER" ;;
   esac
-  printf '\n  %b[%s]%b %b%s%b\n' "$color$C_BOLD" "$tag" "$C_RESET" "$C_TEXT" "$msg" "$C_RESET"
+  if [[ "${VOIDLINK_JSON_STDOUT:-0}" == "1" ]]; then
+    printf '\n  %b[%s]%b %b%s%b\n' "$color$C_BOLD" "$tag" "$C_RESET" "$C_TEXT" "$msg" "$C_RESET" >&2
+  else
+    printf '\n  %b[%s]%b %b%s%b\n' "$color$C_BOLD" "$tag" "$C_RESET" "$C_TEXT" "$msg" "$C_RESET"
+  fi
   vl_log "$level" "$msg"
 }
 
@@ -483,8 +505,16 @@ vl_spinner_start() {
   local label="${1:-Working}"
   vl_spinner_stop "" >/dev/null 2>&1 || true
   if [[ "${VOIDLINK_ANIM:-1}" == "0" ]] || ! vl_has_tty; then
-    printf '  %b%s%b %s...\n' "$C_MUTED" "$G_PTR" "$C_RESET" "$label"
+    if [[ "${VOIDLINK_JSON_STDOUT:-0}" == "1" ]]; then
+      printf '  %b%s%b %s...\n' "$C_MUTED" "$G_PTR" "$C_RESET" "$label" >&2
+    else
+      printf '  %b%s%b %s...\n' "$C_MUTED" "$G_PTR" "$C_RESET" "$label"
+    fi
     return 0
+  fi
+  local label_file="$VL_RUNTIME_DIR/spinner_label"
+  if [[ -n "$VL_RUNTIME_DIR" ]]; then
+    printf '%s' "$label" > "$label_file" 2>/dev/null || true
   fi
   (
     local frames
@@ -498,9 +528,13 @@ vl_spinner_start() {
     trap 'exit 0' TERM INT
     while true; do
       el=$(( $(vl_now) - start ))
+      local cur_label="$label"
+      if [[ -n "$label_file" && -f "$label_file" ]]; then
+        cur_label="$(cat "$label_file" 2>/dev/null || printf '%s' "$label")"
+      fi
       printf '\r\033[K  %b%s%b %b%s%b %b[%02ds]%b' \
         "$C_CRIMSON" "${frames[$(( i % ${#frames[@]} ))]}" "$C_RESET" \
-        "$C_TEXT" "$label" "$C_RESET" "$C_MUTED" "$el" "$C_RESET" > /dev/tty 2>/dev/null || exit 0
+        "$C_TEXT" "$cur_label" "$C_RESET" "$C_MUTED" "$el" "$C_RESET" > /dev/tty 2>/dev/null || exit 0
       i=$(( i + 1 ))
       sleep 0.12 2>/dev/null || sleep 1
     done
@@ -519,17 +553,33 @@ vl_spinner_stop() {
       printf '\r\033[K' > /dev/tty 2>/dev/null || true
     fi
   fi
+  [[ -z "${VL_RUNTIME_DIR:-}" ]] || rm -f "$VL_RUNTIME_DIR/spinner_label" 2>/dev/null || true
   if [[ -n "$status" && -n "$msg" ]]; then
     vl_notify "$status" "$msg"
   elif [[ -n "$msg" ]]; then
-    printf '\r\033[K  %s\n' "$msg"
+    if [[ "${VOIDLINK_JSON_STDOUT:-0}" == "1" ]]; then
+      printf '\r\033[K  %s\n' "$msg" >&2
+    else
+      printf '\r\033[K  %s\n' "$msg"
+    fi
   fi
+}
+
+vl_spinner_update() {
+  local label="${1-}"
+  if [[ -n "${VL_RUNTIME_DIR:-}" && -f "$VL_RUNTIME_DIR/spinner_label" ]]; then
+    printf '%s' "$label" > "$VL_RUNTIME_DIR/spinner_label.tmp" 2>/dev/null &&       mv -f "$VL_RUNTIME_DIR/spinner_label.tmp" "$VL_RUNTIME_DIR/spinner_label" 2>/dev/null || true
+  fi
+  return 0
 }
 
 # Reads one line from /dev/tty (or stdin if no tty).
 # Return codes: 0 = line read, 1 = EOF, 130 = interrupted.
 vl_read_line() {
   local prompt="$1" varname="$2" default="${3-}" val=""
+  # Bash `read -p` does not interpret backslash escapes; normalize \n / \t passed by menus.
+  prompt="${prompt//\\n/$'\n'}"
+  prompt="${prompt//\\t/$'\t'}"
   local full_prompt="$prompt"
   if [[ -n "$default" ]]; then
     full_prompt="${prompt}${C_MUTED} [${default}]${C_RESET}"
@@ -552,6 +602,7 @@ vl_read_line() {
     val="$default"
   fi
   printf -v "$varname" '%s' "$val"
+  declare -F vl_touch_ui_activity >/dev/null 2>&1 && vl_touch_ui_activity
   return 0
 }
 
@@ -572,6 +623,15 @@ vl_read_secret() {
   fi
   val="${val//$'\r'/}"
   printf -v "$varname" '%s' "$val"
+  declare -F vl_touch_ui_activity >/dev/null 2>&1 && vl_touch_ui_activity
+  return 0
+}
+
+vl_dialog_passwordbox() {
+  local title="$1" text="$2" varname="$3"
+  vl_dialog_password "$title" "$text" || return $?
+  printf -v "$varname" '%s' "$VL_DIALOG_RESULT"
+  declare -F vl_touch_ui_activity >/dev/null 2>&1 && vl_touch_ui_activity
   return 0
 }
 

@@ -1,68 +1,68 @@
 # shellcheck shell=bash
 # Sourced library module: cross-module globals are consumed by bin/voidlink and sibling libs.
 # shellcheck disable=SC2034
-# VOIDLINK — dashboard renderer & strict, injection-safe command dispatch.
+# VOIDLINK v3 — cyberpunk OpenHands computer dashboard & strict, injection-safe dispatch.
 [[ -n "${_VOIDLINK_DISPATCH_LOADED:-}" ]] && return 0
 _VOIDLINK_DISPATCH_LOADED=1
 
 declare -A VL_CMD_HANDLER=(
-  [1]="vl_cs_connect"
-  [2]="vl_cs_select"
-  [3]="vl_cs_start"
-  [4]="vl_cs_stop"
-  [5]="vl_cs_create"
-  [6]="vl_cs_list_all"
-  [7]="vl_cs_info"
-  [8]="vl_cs_terminal"
-  [9]="vl_cs_reconnect"
-  [10]="vl_auth_settings"
-  [11]="vl_auth_disconnect"
+  [1]="vl_menu_connect"
+  [2]="vl_menu_terminal"
+  [3]="vl_menu_exec"
+  [4]="vl_menu_disconnect"
+  [5]="vl_lifecycle_settings_menu"
+  [6]="vl_vault_menu"
+  [7]="vl_menu_ops"
+  [8]="vl_menu_replace"
+  [9]="vl_menu_reconnect"
+  [10]="vl_menu_diagnostics"
+  [11]="vl_menu_security"
   [12]="vl_cmd_exit"
 )
 
 declare -A VL_CMD_LABEL=(
-  [1]="Connect to Codespace"
-  [2]="Select Codespace"
-  [3]="Start Codespace"
-  [4]="Stop Codespace"
-  [5]="Create Codespace"
-  [6]="List all Codespaces"
-  [7]="View machine information"
-  [8]="Open remote terminal"
-  [9]="Reconnect to existing Codespace"
-  [10]="GitHub authentication settings"
-  [11]="Disconnect GitHub account"
-  [12]="Exit application"
+  [1]="Connect / resume computer"
+  [2]="Interactive terminal & files"
+  [3]="Run remote command"
+  [4]="Disconnect local (keep running)"
+  [5]="Auto-pause, resume & lifecycle"
+  [6]="Persistent vault & recovery"
+  [7]="Packages, root, services & Kali"
+  [8]="Replace computer + restore"
+  [9]="Reconnect / repair link"
+  [10]="Live diagnostics & footprint"
+  [11]="OpenHands key & security"
+  [12]="Exit VOIDLINK"
 )
 
 declare -A VL_CMD_SHORT=(
   [1]="Connect"
-  [2]="Select target"
-  [3]="Start machine"
-  [4]="Stop machine"
-  [5]="Create new"
-  [6]="List all"
-  [7]="Machine info"
-  [8]="Remote terminal"
-  [9]="Reconnect"
-  [10]="Auth settings"
-  [11]="Disconnect"
+  [2]="Terminal & files"
+  [3]="Remote exec"
+  [4]="Disconnect local"
+  [5]="Auto-pause & lifecycle"
+  [6]="Vault & recovery"
+  [7]="Packages / root / Kali"
+  [8]="Replace & restore"
+  [9]="Reconnect link"
+  [10]="Diagnostics"
+  [11]="API key & security"
   [12]="Exit"
 )
 
 declare -A VL_CMD_DESC=(
-  [1]="Auto-start target & open interactive SSH"
-  [2]="Choose active remote computer"
-  [3]="Power on stopped target & poll state"
-  [4]="Shut down target (confirmed)"
-  [5]="Provision repo/machine/idle timeout"
-  [6]="Inventory table of all Codespaces"
-  [7]="Live VM, Git & billing telemetry"
-  [8]="Interactive shell or remote command"
-  [9]="Resume last session with retry"
-  [10]="Verify, inspect or replace PAT"
-  [11]="Remove local GitHub credential"
-  [12]="Close VOIDLINK cleanly"
+  [1]="Provision/wake sandbox + verify live"
+  [2]="PTY / root / SSH / SFTP / file copy"
+  [3]="Execute bash inside sandbox"
+  [4]="Close local link; sandbox stays on"
+  [5]="2h idle guard, pause, wake"
+  [6]="Encrypted off-sandbox backup/restore"
+  [7]="apt, cybersec tools, users, daemons"
+  [8]="Rotate VM + restore latest snapshot"
+  [9]="Re-probe tunnel, session & sshd"
+  [10]="End-to-end probe & phone storage"
+  [11]="Revalidate/replace key, theme, logout"
+  [12]="Close controller cleanly"
 )
 
 VL_NORM_CMD=""
@@ -70,19 +70,17 @@ VL_NORM_RAW=""
 VL_ERROR_SHOWN=0
 VL_FORCE_GRID=0
 
-# Normalizes raw menu input.
+# Normalizes raw menu input without eval or unguarded arithmetic on user strings.
 # Sets VL_NORM_CMD and returns: 0=action, 2=empty (redraw), 1=invalid.
 vl_normalize_command() {
   local s="${1-}"
   VL_NORM_CMD=""
   VL_NORM_RAW=""
-  # Strip bracketed paste wrappers and all ANSI escape sequences.
   s="${s//$'\033[200~'/}"
   s="${s//$'\033[201~'/}"
   s="${s//$'\033[?2004h'/}"
   s="${s//$'\033[?2004l'/}"
   s="$(printf '%s' "$s" | sed -E $'s/\033(\\[[0-9;?]*[a-zA-Z]|\\][^\x07]*\x07|.)//g')"
-  # Remove CR/LF/NUL and trim leading/trailing whitespace.
   s="${s//$'\r'/}"
   s="${s//$'\n'/}"
   s="${s#"${s%%[![:space:]]*}"}"
@@ -95,13 +93,12 @@ vl_normalize_command() {
 
   if [[ "$s" =~ ^0*([0-9]+)$ ]]; then
     local n="${BASH_REMATCH[1]}"
-    # Guard against absurdly long numbers overflowing arithmetic.
     if (( ${#n} > 4 )); then
       return 1
     fi
     n="$(( 10#$n ))"
     if (( n == 0 )); then
-      VL_NORM_CMD="12"   # 0 / 00 = Exit alias (matches legacy habit)
+      VL_NORM_CMD="12"
       return 0
     fi
     if (( n >= 1 && n <= 12 )); then
@@ -112,21 +109,22 @@ vl_normalize_command() {
   fi
 
   case "${s,,}" in
-    connect)                 VL_NORM_CMD="1" ;;
-    select|target)           VL_NORM_CMD="2" ;;
-    start)                   VL_NORM_CMD="3" ;;
-    stop)                    VL_NORM_CMD="4" ;;
-    create|provision)        VL_NORM_CMD="5" ;;
-    list|ls|discover)        VL_NORM_CMD="6" ;;
-    info|status|machine)     VL_NORM_CMD="7" ;;
-    terminal|term|ssh)       VL_NORM_CMD="8" ;;
-    reconnect|resume)        VL_NORM_CMD="9" ;;
-    auth|settings)           VL_NORM_CMD="10" ;;
-    disconnect|logout)       VL_NORM_CMD="11" ;;
-    exit|quit|q)             VL_NORM_CMD="12" ;;
-    r|refresh)               VL_NORM_CMD="refresh" ;;
-    h|help|"?")              VL_NORM_CMD="help" ;;
-    *)                       return 1 ;;
+    connect|start|resume|wake) VL_NORM_CMD="1" ;;
+    terminal|term|ssh|shell|files|sftp) VL_NORM_CMD="2" ;;
+    exec|run|cmd)              VL_NORM_CMD="3" ;;
+    detach|idle)               VL_NORM_CMD="4" ;;
+    pause|lifecycle|autopause) VL_NORM_CMD="5" ;;
+    vault|backup|restore|persist) VL_NORM_CMD="6" ;;
+    ops|pkg|install|kali|root) VL_NORM_CMD="7" ;;
+    replace|rotate)            VL_NORM_CMD="8" ;;
+    reconnect|repair)          VL_NORM_CMD="9" ;;
+    diag|doctor|check)         VL_NORM_CMD="10" ;;
+    auth|key|settings|security) VL_NORM_CMD="11" ;;
+    disconnect|logout)         VL_NORM_CMD="logout" ;;
+    exit|quit|q)               VL_NORM_CMD="12" ;;
+    r|refresh)                 VL_NORM_CMD="refresh" ;;
+    h|help|"?")                VL_NORM_CMD="help" ;;
+    *)                         return 1 ;;
   esac
   return 0
 }
@@ -136,28 +134,26 @@ vl_cmd_exit() {
   return 0
 }
 
-# Executes a canonical command key (1..12, refresh, help) without eval.
 vl_dispatch() {
   local key="$1" rc=0 handler
   VL_ERROR_SHOWN=0
+  vl_touch_ui_activity
   case "$key" in
     refresh)
-      vl_spinner_start "Refreshing GitHub session & Codespace inventory"
-      if [[ "$VL_AUTH_STATUS" != "none" ]]; then
-        vl_auth_validate "${VL_TOKEN:-}" >/dev/null 2>&1 || true
-      fi
-      vl_cs_refresh quiet || true
-      vl_spinner_stop ""
+      vl_dashboard_refresh_live 1
       return 0
       ;;
     help)
       vl_show_help
       return 0
       ;;
+    logout)
+      vl_auth_logout || true
+      return 0
+      ;;
   esac
 
-  # Strict numeric guard BEFORE associative array subscript lookup: prevents
-  # subscript expansion attacks on older Bash versions and garbage keys.
+  # Strict numeric guard BEFORE associative array subscript lookup (prevents subscript expansion).
   if [[ ! "$key" =~ ^[0-9]{1,2}$ ]] || [[ ! -v "VL_CMD_HANDLER[$key]" ]]; then
     vl_notify ERROR "Unknown operation key '${key:0:16}'. Expected 1-12."
     return 64
@@ -177,229 +173,301 @@ vl_dispatch() {
   vl_log INFO "Dispatch option=$key handler=$handler"
   "$handler" || rc=$?
   vl_log INFO "Completed option=$key handler=$handler rc=$rc"
-
-  if (( rc != 0 && VL_ERROR_SHOWN == 0 )); then
-    # Handlers may return 1 on user cancel (e.g. no target selected).
-    if [[ "$rc" != "130" ]]; then
-      vl_log DEBUG "Option $key returned non-zero rc=$rc"
-    fi
-  fi
+  vl_touch_ui_activity
   return "$rc"
 }
 
-# Shared helper: resolves the selected Codespace's cached row into VL_SEL_* globals.
-vl_load_selected_summary() {
-  VL_SEL_NAME="$(vl_state_get selected_codespace "")"
-  VL_SEL_STATE="NONE"
-  VL_SEL_REPO="$(vl_state_get selected_repo "")"
-  VL_SEL_BRANCH=""
-  VL_SEL_MACH=""
-  VL_SEL_MACH_SHORT=""
-  VL_SEL_GIT=""
-  VL_SEL_DIRTY="false"
-  VL_SEL_TUNNEL="$(vl_state_get selected_tunnel_ready "false")"
-  if [[ -n "$VL_SEL_NAME" ]]; then
-    local row
-    row="$(jq -c --arg n "$VL_SEL_NAME" '[.codespaces[] | select(.name == $n)][0] // empty' <<< "$VL_CACHE_JSON")"
-    if [[ -n "$row" ]]; then
-      VL_SEL_STATE="$(jq -r '.state // "Unknown"' <<< "$row")"
-      VL_SEL_REPO="$(jq -r '.repo // ""' <<< "$row")"
-      VL_SEL_BRANCH="$(jq -r '.branch // ""' <<< "$row")"
-      VL_SEL_MACH="$(jq -r 'if .cpus > 0 then "\(.cpus) vCPU · \(.mem_gb) GiB RAM · \(.storage_gb) GiB" else (.machine_display // "") end' <<< "$row")"
-      VL_SEL_MACH_SHORT="$(jq -r 'if .cpus > 0 then "\(.cpus)vCPU/\(.mem_gb)G · \(.machine)" else (.machine // .machine_display // "") end' <<< "$row")"
-      VL_SEL_DIRTY="$(jq -r 'if (.uncommitted == true or .unpushed == true) then "true" else "false" end' <<< "$row")"
-      VL_SEL_GIT="$(jq -r 'if .uncommitted == true and .unpushed == true then "dirty+unpushed"
-                            elif .uncommitted == true then "dirty"
-                            elif .unpushed == true then "unpushed"
-                            else "clean" end' <<< "$row")"
-      VL_SEL_TUNNEL="$(jq -r 'if .tunnel_ready == true then "true" else "false" end' <<< "$row")"
-    else
-      VL_SEL_STATE="UNVERIFIED"
+# ---------------------------------------------------------------------------
+# Shared UI connection gate
+# ---------------------------------------------------------------------------
+
+vl_ensure_connected_ui() {
+  if [[ "${VL_AGENT_READY:-0}" == "1" ]] && vl_bridge_probe >/dev/null 2>&1; then
+    vl_watchdog_start >/dev/null 2>&1 || true
+    return 0
+  fi
+  local rc=0
+  vl_connect_computer 1 0 1 || rc=$?
+  if (( rc == 0 )); then
+    vl_watchdog_start >/dev/null 2>&1 || true
+    return 0
+  fi
+  vl_notify ERROR "Cannot connect to OpenHands computer: ${VL_LAST_CONNECT_ERROR:-unknown error}"
+  VL_ERROR_SHOWN=1
+  return "$rc"
+}
+
+# Refresh Cloud status + live telemetry for dashboard cards (quiet).
+vl_dashboard_refresh_live() {
+  local verbose="${1:-0}"
+  if [[ "$VL_AUTH_STATUS" == "none" ]]; then
+    return 0
+  fi
+  (( verbose )) && vl_spinner_start "Refreshing OpenHands sandbox & live telemetry"
+  if [[ -n "${VL_BRIDGE_BASIC:-}" && "${VL_AGENT_READY:-0}" == "1" ]]; then
+    if vl_bridge_probe >/dev/null 2>&1; then
+      if [[ "${VL_LINK_ESTABLISHED:-0}" == "1" && "${VL_SANDBOX_STATUS:-}" == "RUNNING" ]] \
+        && [[ "$(vl_state_get connection_status IDLE)" != "CONNECTED" ]]; then
+        vl_state_merge "$(jq -nc --arg tr "$(vl_current_transport_label)" \
+          '{connection_status:"CONNECTED", transport:$tr, last_verified_at:(now|todate)}')" >/dev/null 2>&1 || true
+      fi
+    elif [[ "${VL_LINK_ESTABLISHED:-0}" == "1" && "${VL_SANDBOX_STATUS:-}" == "RUNNING" ]]; then
+      vl_state_merge '{"connection_status":"RECONNECTING"}' >/dev/null 2>&1 || true
     fi
   fi
+  # Throttled self-heal after a transient Worker/bridge blip: never auto-creates or auto-resumes VMs,
+  # and never runs while an interactive child, remote op, or vault job owns the terminal/link.
+  if [[ "${VL_LINK_ESTABLISHED:-0}" == "1" && "${VL_SANDBOX_STATUS:-}" == "RUNNING" ]] \
+    && (( ! ${VL_OP_ACTIVE:-0} && ! ${VL_CHILD_RUNNING:-0} && ! ${VL_VAULT_JOB_ACTIVE:-0} )); then
+    local _now _last
+    _now="$(vl_now)"
+    _last="${VL_LAST_RECOVER_ATTEMPT:-0}"
+    if [[ "${VL_AGENT_READY:-0}" != "1" ]] && (( _now - _last >= 15 )); then
+      VL_LAST_RECOVER_ATTEMPT="$_now"
+      vl_recover_link_quiet || true
+    elif [[ "${VL_AGENT_READY:-0}" == "1" && "${VL_SSH_READY:-0}" == "0" ]]; then
+      _last="${VL_LAST_SSH_HEAL_ATTEMPT:-0}"
+      if (( _now - _last >= 30 )); then
+        VL_LAST_SSH_HEAL_ATTEMPT="$_now"
+        local _wr=0
+        [[ "${VL_ROOT_MODE:-none}" != "none" ]] && _wr=1
+        if vl_bridge_ensure_ssh "$_wr" 1 >/dev/null 2>&1 && [[ "$(vl_state_get connection_status IDLE)" == "CONNECTED" ]]; then
+          vl_state_merge "$(jq -nc --arg tr "$(vl_current_transport_label)" '{transport:$tr}')" >/dev/null 2>&1 || true
+        fi
+      fi
+    fi
+  fi
+  if [[ "${VL_AGENT_READY:-0}" != "1" ]] || (( verbose )); then
+    if [[ "$VL_AUTH_STATUS" == "offline" ]]; then
+      vl_auth_validate "${VL_OH_KEY:-}" keep >/dev/null 2>&1 && vl_auth_save "$VL_OH_KEY" >/dev/null 2>&1 || true
+    fi
+    if [[ "$VL_AUTH_STATUS" == "verified" ]]; then
+      local rc=0
+      vl_cloud_inspect >/dev/null 2>&1 || rc=$?
+      (( rc == 0 || rc == 94 )) || vl_http_load_last_status
+      if (( rc == 91 )); then
+        vl_auth_startup_check >/dev/null 2>&1 || true
+      elif (( rc != 0 && rc != 94 )); then
+        VL_SANDBOX_STATUS="UNREACHABLE (${VL_LAST_HTTP_KIND})"
+      fi
+    fi
+  fi
+  (( verbose )) && vl_spinner_stop ""
+  return 0
 }
+
+# ---------------------------------------------------------------------------
+# Dashboard cards
+# ---------------------------------------------------------------------------
 
 vl_conn_color() {
   local conn="$1"
   case "$conn" in
-    CONNECTED)            printf '%s' "$C_OK" ;;
-    CONNECTING*|RECONNECTING*) printf '%s' "$C_WARN" ;;
-    DROPPED*|DEGRADED*|"SSH ERROR"*) printf '%s' "$C_CRIMSON" ;;
-    *)                    printf '%s' "$C_MUTED" ;;
+    CONNECTED)                 printf '%s' "$C_OK" ;;
+    PROVISIONING*|RECONNECTING*|RESUMING*) printf '%s' "$C_WARN" ;;
+    PAUSED)                    printf '%s' "$C_ICE" ;;
+    ERROR*|*UNREACHABLE*|*FAILED*) printf '%s' "$C_CRIMSON" ;;
+    *)                         printf '%s' "$C_MUTED" ;;
   esac
 }
 
-vl_ssh_health_badge() {
-  local h="${1:-UNTESTED}" err="${2:-none}"
-  case "$h" in
-    HEALTHY) printf '%b%s HEALTHY%b' "$C_OK" "$G_DOT_ON" "$C_PANEL" ;;
-    FAILED)  printf '%b%s FAILED (%s)%b' "$C_CRIMSON" "$G_DOT_OFF" "$err" "$C_PANEL" ;;
-    DROPPED) printf '%b%s DROPPED%b' "$C_WARN" "$G_DOT_OFF" "$C_PANEL" ;;
-    STOPPED) printf '%b%s STOPPED%b' "$C_MUTED" "$G_DOT_OFF" "$C_PANEL" ;;
-    *)       printf '%b%s UNTESTED%b' "$C_MUTED" "$G_DOT_OFF" "$C_PANEL" ;;
+vl_root_badge() {
+  local rm="${1:-unknown}"
+  case "$rm" in
+    root)  printf '%b%s ROOT (uid 0)%b' "$C_OK" "$G_DOT_ON" "$C_PANEL" ;;
+    sudo)  printf '%b%s SUDO (passwordless)%b' "$C_OK" "$G_DOT_ON" "$C_PANEL" ;;
+    none)  printf '%b%s USER-ONLY (no root)%b' "$C_WARN" "$G_DOT_OFF" "$C_PANEL" ;;
+    *)     printf '%b%s UNVERIFIED%b' "$C_MUTED" "$G_DOT_OFF" "$C_PANEL" ;;
   esac
+}
+
+vl_telemetry_age_tag() {
+  if [[ "${VL_AGENT_READY:-0}" != "1" ]]; then
+    if [[ "$(jq -r '.stale // true' <<< "$VL_TELEM_META_JSON")" == "true" ]]; then
+      printf 'CACHED / OFFLINE'
+      return 0
+    fi
+  fi
+  local age
+  age="$(vl_telem_age)"
+  if (( age > 90 )); then
+    printf 'STALE %ss' "$age"
+  else
+    printf 'LIVE %ss AGO' "$age"
+  fi
 }
 
 vl_render_header_panel() {
-  local auth_badge user target conn expires conn_color
+  local auth_badge fp conn conn_col tr recon key_hint
   case "$VL_AUTH_STATUS" in
     verified) auth_badge="${C_OK}${G_DOT_ON} VERIFIED${C_PANEL}" ;;
-    limited)  auth_badge="${C_WARN}${G_DOT_ON} LIMITED${C_PANEL}" ;;
     offline)  auth_badge="${C_WARN}${G_DOT_OFF} OFFLINE${C_PANEL}" ;;
-    *)        auth_badge="${C_CRIMSON}${G_DOT_OFF} DISCONNECTED${C_PANEL}" ;;
+    *)        auth_badge="${C_CRIMSON}${G_DOT_OFF} NO KEY${C_PANEL}" ;;
   esac
-  user="@${VL_USER_LOGIN:-unlinked}"
-  target="$(vl_state_get selected_codespace "none selected")"
-  conn="$(vl_state_get connection_status "IDLE")"
-  conn_color="$(vl_conn_color "$conn")"
-  expires="${VL_TOKEN_EXPIRES:-unknown}"
-  [[ "$expires" == "unknown" || -z "$expires" ]] || expires="${expires%% *}"
+  fp="none"
+  [[ -z "${VL_OH_KEY:-}" ]] || fp="$(vl_key_fingerprint "$VL_OH_KEY")"
+  key_hint="${VL_KEY_NAME:-unlinked}"
+  conn="$(vl_state_get connection_status IDLE)"
+  conn_col="$(vl_conn_color "$conn")"
+  tr="$(vl_state_get transport none)"
+  recon="$(vl_state_get reconnect_count 0)"
 
-  vl_panel_begin "UPLINK STATUS" "GITHUB AUTH"
-  if (( VL_W < 46 )); then
-    vl_panel_line "${C_MUTED}AUTH${C_PANEL} ${auth_badge} ${C_BRIGHT}$(vl_truncate "$user" 18)${C_PANEL}"
-    vl_panel_line "${C_MUTED}LINK${C_PANEL} ${conn_color}$(vl_truncate "$conn" $(( VL_W - 8 )))${C_PANEL}"
-    vl_panel_line "${C_MUTED}TRGT${C_PANEL} ${C_EMBER}$(vl_truncate "$target" $(( VL_W - 8 )))${C_PANEL}"
+  vl_panel_begin "UPLINK STATUS" "OPENHANDS"
+  vl_kv "AUTH" "${auth_badge}  ${C_ICE}${fp}${C_PANEL}"
+  vl_kv "KEY NAME" "${C_BRIGHT}$(vl_truncate "$key_hint" $(( VL_W - 18 )))${C_PANEL}"
+  vl_kv "LINK" "${conn_col}$(vl_truncate "$conn" $(( VL_W - 18 )))${C_PANEL}"
+  vl_kv "TRANSPORT" "${C_CYAN}$(vl_truncate "$tr" $(( VL_W - 18 )))${C_PANEL}  ${C_MUTED}reconn:${recon}${C_PANEL}"
+  vl_panel_end
+}
+
+vl_render_metrics_panel() {
+  local sbx_st cpus cpu load1 mem_u mem_t mem_p disk_u disk_t disk_p tag
+  sbx_st="${VL_SANDBOX_STATUS:-$(vl_state_get connection_status NONE)}"
+  if [[ "$(vl_state_get connection_status IDLE)" == "PAUSED" ]]; then sbx_st="PAUSED"; fi
+  cpus="$(vl_telem_get cpus 0)"
+  cpu="$(vl_telem_get cpu_pct -)"
+  load1="$(vl_telem_get load1 -)"
+  mem_u="$(vl_telem_get mem_used_mb 0)"
+  mem_t="$(vl_telem_get mem_total_mb 0)"
+  mem_p="$(vl_telem_get mem_pct -)"
+  disk_u="$(vl_telem_get disk_used_gb 0)"
+  disk_t="$(vl_telem_get disk_total_gb 0)"
+  disk_p="$(vl_telem_get disk_pct -)"
+  tag="$(vl_telemetry_age_tag)"
+
+  vl_panel_begin "COMPUTER TELEMETRY" "$tag"
+  vl_panel_line "${C_MUTED}SANDBOX     ${C_PANEL}$(vl_state_badge "$sbx_st")"
+  if (( VL_W < 44 )); then
+    vl_panel_line "${C_MUTED}CPU ${cpu}%/${cpus}c  MEM ${mem_p}%  DSK ${disk_p}%${C_PANEL}"
   else
-    vl_panel_line "${C_MUTED}AUTH ${C_PANEL}${auth_badge}  ${C_MUTED}USER ${C_PANEL}${C_BRIGHT}$(vl_truncate "$user" $(( VL_W - 26 )))${C_PANEL}"
-    vl_panel_line "${C_MUTED}LINK ${C_PANEL}${conn_color}$(vl_pad_text "$(vl_truncate "$conn" 18)" 18)${C_PANEL} ${C_MUTED}PAT ${C_PANEL}${C_ICE}${expires}${C_PANEL}"
-    vl_panel_line "${C_MUTED}TRGT ${C_PANEL}${C_EMBER}$(vl_truncate "$target" $(( VL_W - 9 )))${C_PANEL}"
+    local bw=10
+    (( VL_W >= 48 )) && bw=12
+    vl_panel_line "${C_MUTED}CPU         ${C_PANEL}$(vl_meter_bar "$cpu" "$bw" "$C_CYAN") ${C_TEXT}$(vl_pad_text "${cpu}%" 6)${C_PANEL} ${C_MUTED}${cpus}vCPU ld:${load1}${C_PANEL}"
+    vl_panel_line "${C_MUTED}RAM         ${C_PANEL}$(vl_meter_bar "$mem_p" "$bw" "$C_CRIMSON") ${C_TEXT}$(vl_pad_text "${mem_p}%" 6)${C_PANEL} ${C_MUTED}${mem_u}/${mem_t} MB${C_PANEL}"
+    vl_panel_line "${C_MUTED}DISK        ${C_PANEL}$(vl_meter_bar "$disk_p" "$bw" "$C_EMBER") ${C_TEXT}$(vl_pad_text "${disk_p}%" 6)${C_PANEL} ${C_MUTED}${disk_u}/${disk_t} GB${C_PANEL}"
   fi
   vl_panel_end
 }
 
-vl_render_overview_panel() {
-  local total running stopped other cache_tag
-  total="$(jq -r '.total_count // 0' <<< "$VL_CACHE_JSON")"
-  running="$(jq -r '.running // 0' <<< "$VL_CACHE_JSON")"
-  stopped="$(jq -r '.stopped // 0' <<< "$VL_CACHE_JSON")"
-  other="$(jq -r '.other // 0' <<< "$VL_CACHE_JSON")"
-  vl_load_selected_summary
-
-  if [[ "$(vl_cache_meta_stale)" == "true" ]]; then
-    cache_tag="CACHED/OFFLINE"
-  else
-    local epoch age
-    epoch="$(jq -r '.fetched_epoch // 0' <<< "$VL_CACHE_META_JSON")"
-    age=$(( $(vl_now) - epoch ))
-    (( age < 0 )) && age=0
-    cache_tag="SYNC ${age}s AGO"
-  fi
-
-  vl_panel_begin "SYSTEM OVERVIEW" "$cache_tag"
-  local c1="${C_BRIGHT}TOTAL ${total}${C_PANEL}"
-  local c2="${C_OK}RUN ${running}${C_PANEL}"
-  local c3="${C_MUTED}STOP ${stopped}${C_PANEL}"
-  local c4="${C_WARN}OTHER ${other}${C_PANEL}"
-  vl_panel_line "${c1}  ${c2}  ${c3}  ${c4}"
-  vl_panel_line "${C_MUTED}STATE${C_PANEL} $(vl_state_badge "$VL_SEL_STATE") ${C_CYAN}$(vl_truncate "${VL_SEL_MACH_SHORT:-no machine selected}" $(( VL_W - 22 )))${C_PANEL}"
-  local git_col="$C_OK"
-  [[ "$VL_SEL_DIRTY" == "true" ]] && git_col="$C_WARN"
-  local repo_line="${VL_SEL_REPO:-no repository}"
-  [[ -z "$VL_SEL_BRANCH" ]] || repo_line+=" @ ${VL_SEL_BRANCH}"
-  local git_disp="$VL_SEL_GIT"
-  [[ "$git_disp" == "dirty+unpushed" ]] && git_disp="dirty*"
-  local repo_w=$(( VL_W - 10 - ${#git_disp} ))
-  (( repo_w < 8 )) && repo_w=8
-  vl_panel_line "${C_MUTED}REPO${C_PANEL} ${C_TEXT}$(vl_pad_text "$(vl_truncate "$repo_line" "$repo_w")" "$repo_w")${C_PANEL} ${git_col}${git_disp}${C_PANEL}"
+vl_render_identity_panel() {
+  local host os_info sid cid ws
+  host="$(vl_telem_get hostname unprovisioned)"
+  os_info="$(vl_telem_get os_pretty unknown) · $(vl_telem_get arch '?')"
+  sid="${VL_SANDBOX_ID:-$(vl_state_get sandbox_id none)}"
+  cid="${VL_CONVERSATION_ID:-$(vl_state_get conversation_id none)}"
+  ws="$(vl_telem_get workspace_dir /workspace/project)"
+  vl_panel_begin "COMPUTER IDENTITY" "REMOTE LINUX"
+  vl_kv "HOSTNAME" "${C_EMBER}$(vl_truncate "$host" $(( VL_W - 18 )))${C_PANEL}"
+  vl_kv "OS" "$(vl_truncate "$os_info" $(( VL_W - 18 )))"
+  vl_kv "SANDBOX" "${C_ICE}$(vl_truncate "$sid" $(( VL_W - 18 )))${C_PANEL}"
+  vl_kv "CONVO" "${C_MUTED}$(vl_truncate "$cid" $(( VL_W - 18 )))${C_PANEL}"
+  vl_kv "WORKDIR" "${C_CYAN}$(vl_truncate "$ws" $(( VL_W - 18 )))${C_PANEL}"
   vl_panel_end
 }
 
-vl_render_target_panel() {
-  vl_load_selected_summary
-  local dcpath tun_ret retention tun_col
-  dcpath="$(vl_state_get selected_devcontainer "")"
-  [[ -n "$dcpath" ]] || dcpath="default universal image"
-  if [[ "$VL_SEL_STATE" == "Shutdown" ]]; then
-    retention="$(vl_state_get selected_retention "")"
-    if [[ -n "$retention" ]]; then retention="until ${retention:0:10}"; else retention="disk retained"; fi
+vl_render_persistence_panel() {
+  local rm pid1 capa kali vault_line rec
+  rm="$(vl_telem_get root_mode "${VL_ROOT_MODE:-unknown}")"
+  [[ "${VL_AGENT_READY:-0}" == "1" ]] || rm="unknown"
+  pid1="$(vl_telem_get pid1 '?')"
+  capa="$(vl_telem_get cap_sys_admin false)"
+  kali="$(vl_telem_get kali_mode unknown)"
+  rec="$(vl_state_get recovery_status NONE)"
+  if [[ "${VL_VAULT_MODE:-none}" == "none" ]]; then
+    vault_line="${C_WARN}NOT ARMED — pause/resume disk only${C_PANEL}"
   else
-    retention="stop keeps disk"
+    vault_line="${C_OK}${G_DOT_ON} ${VL_VAULT_MODE}${C_PANEL} ${C_MUTED}snap:${VL_VAULT_LAST_SNAPSHOT:0:10}${C_PANEL}"
   fi
-  if [[ "$VL_SEL_TUNNEL" == "true" ]]; then
-    tun_col="${C_OK}ready${C_PANEL}"
-  elif [[ "$VL_SEL_STATE" == "Available" ]]; then
-    tun_col="${C_WARN}probe-gated${C_PANEL}"
-  else
-    tun_col="${C_MUTED}offline${C_PANEL}"
-  fi
-  vl_panel_begin "TARGET MACHINE" "REMOTE LINUX"
-  vl_kv "NAME" "${C_EMBER}$(vl_truncate "${VL_SEL_NAME:-none selected}" $(( VL_W - 15 )))${C_PANEL}"
-  vl_kv "STATE" "$(vl_state_badge "$VL_SEL_STATE")"
-  vl_kv "SPECS" "$(vl_truncate "${VL_SEL_MACH:-unknown}" $(( VL_W - 15 )))"
-  vl_kv "DEVCONT" "$(vl_truncate "$dcpath" $(( VL_W - 15 )))"
-  vl_kv "TUNNEL" "$tun_col  ${C_MUTED}${retention}${C_PANEL}"
+  vl_panel_begin "ROOT & PERSISTENCE" "OFF-SANDBOX"
+  vl_kv "ROOT" "$(vl_root_badge "$rm")"
+  vl_kv "INIT/CAPS" "${pid1}  ${C_MUTED}SYS_ADMIN:${capa} · Kali:${kali}${C_PANEL}"
+  vl_kv "VAULT" "$vault_line"
+  vl_kv "BACKUP" "${C_MUTED}$(vl_truncate "$(vl_state_get last_snapshot_at never)" $(( VL_W - 18 )))${C_PANEL}"
+  vl_kv "RECOVERY" "${C_CYAN}$(vl_truncate "$rec" $(( VL_W - 18 )))${C_PANEL}"
   vl_panel_end
 }
 
-vl_render_ssh_panel() {
-  local ssh_h ssh_err verified endpoint workdir last_exit
-  ssh_h="$(vl_state_get ssh_health "UNTESTED")"
-  ssh_err="$(vl_state_get last_ssh_error_kind "none")"
-  verified="$(vl_state_get last_ssh_verified_at "")"
-  endpoint="$(vl_state_get remote_endpoint "")"
-  workdir="$(vl_state_get remote_workdir "")"
-  last_exit="$(vl_state_get last_session_exit "-")"
-  [[ -z "$verified" ]] || verified="${verified:11:8} UTC"
+vl_render_lifecycle_panel() {
+  local host_up link_up enabled pause_after idle_s ui_idle clients sshc busy wd_state
+  host_up="$(vl_telem_get uptime_s 0)"
+  local ep
+  ep="$(vl_state_get link_started_epoch 0)"
+  if [[ "$(vl_state_get connection_status IDLE)" == "CONNECTED" ]] && vl_is_uint "$ep" && (( ep > 0 )); then
+    link_up="$(vl_fmt_duration $(( $(vl_now) - ep )))"
+  else
+    link_up="not linked"
+  fi
+  enabled="$(vl_state_get auto_pause_enabled true)"
+  pause_after="$(vl_state_get idle_pause_seconds 7200)"
+  idle_s="$(vl_telem_get idle_s 0)"
+  ui_idle="$(vl_ui_idle_seconds)"
+  clients="$(vl_telem_get active_clients 0)"
+  sshc="$(vl_telem_get active_ssh 0)"
+  busy="$(vl_telem_get busy false)"
+  if vl_watchdog_running; then wd_state="${C_OK}active${C_PANEL}"; else wd_state="${C_MUTED}standby${C_PANEL}"; fi
 
-  vl_panel_begin "SSH & PERSISTENCE" "VERIFIED PROBE"
-  vl_kv "SSH" "$(vl_ssh_health_badge "$ssh_h" "$ssh_err")"
-  vl_kv "REMOTE" "${C_CYAN}$(vl_truncate "${endpoint:-not verified yet — run [1] Connect}" $(( VL_W - 15 )))${C_PANEL}"
-  vl_kv "WORKDIR" "$(vl_truncate "${workdir:-/workspaces/*}" $(( VL_W - 15 )))"
-  vl_kv "CHECKED" "${verified:-never}  ${C_MUTED}last exit:${last_exit}${C_PANEL}"
-  vl_panel_line "${C_MUTED}Stop keeps disk ${G_SEP} Delete wipes data${C_PANEL}"
+  vl_panel_begin "LIFECYCLE & UPTIME" "GUARDED"
+  vl_kv "HOST UP" "$(vl_fmt_duration "$host_up")"
+  vl_kv "LINK UP" "${C_CYAN}${link_up}${C_PANEL}"
+  if [[ "$enabled" == "true" ]]; then
+    local rem=$(( pause_after - idle_s ))
+    (( rem < 0 )) && rem=0
+    vl_kv "AUTO-PAUSE" "${C_OK}ON${C_PANEL} · $(vl_fmt_duration "$pause_after") idle  ${C_MUTED}left:$(vl_fmt_duration "$rem")${C_PANEL}"
+  else
+    vl_kv "AUTO-PAUSE" "${C_WARN}OFF${C_PANEL}  ${C_MUTED}platform ~20m idle still applies${C_PANEL}"
+  fi
+  vl_kv "IDLE" "sbx:${idle_s}s  ui:${ui_idle}s  ${C_MUTED}watchdog:${wd_state}"
+  if [[ "$busy" == "true" ]]; then
+    vl_kv "GUARDS" "${C_WARN}BUSY${C_PANEL} $(vl_truncate "$(vl_telem_get busy_reasons '')" $(( VL_W - 24 )))"
+  else
+    vl_kv "GUARDS" "ws:${clients} ssh:${sshc} busy:${busy}"
+  fi
   vl_panel_end
 }
 
 vl_render_quick_actions() {
-  local w=$(( VL_W - 4 ))
-  local qa=" ${C_CRIMSON}${C_BOLD}[1] CONNECT${C_PANEL}  ${C_CYAN}[8] TERMINAL${C_PANEL}  ${C_WARN}[9] RECONNECT${C_PANEL}  ${C_MUTED}[4] STOP${C_PANEL}  ${C_CRIMSON}[r] REFRESH${C_PANEL}"
+  local qa=" ${C_CRIMSON}${C_BOLD}[1] CONNECT${C_PANEL}  ${C_CYAN}[2] TERMINAL${C_PANEL}  ${C_WARN}[5] PAUSE${C_PANEL}  ${C_OK}[6] VAULT${C_PANEL}  ${C_EMBER}[r] REFRESH${C_PANEL}"
   vl_panel_line "$qa"
 }
 
 vl_render_short_screen_hud() {
-  # Fits phones with soft keyboard open (<25 rows): all critical state in 5 rows.
-  local total running stopped sel st conn ssh_h
-  total="$(jq -r '.total_count // 0' <<< "$VL_CACHE_JSON")"
-  running="$(jq -r '.running // 0' <<< "$VL_CACHE_JSON")"
-  stopped="$(jq -r '.stopped // 0' <<< "$VL_CACHE_JSON")"
-  vl_load_selected_summary
-  conn="$(vl_state_get connection_status "IDLE")"
-  ssh_h="$(vl_state_get ssh_health "UNTESTED")"
-  local ov_tag="SYNC"
-  [[ "$(vl_cache_meta_stale)" == "true" ]] && ov_tag="CACHED"
-  vl_panel_begin "UPLINK STATUS" "$ov_tag"
-  local auth_short="DISCONNECTED"
-  [[ "$VL_AUTH_STATUS" == "verified" ]] && auth_short="VERIFIED"
-  [[ "$VL_AUTH_STATUS" == "offline" ]] && auth_short="OFFLINE"
-  [[ "$VL_AUTH_STATUS" == "limited" ]] && auth_short="LIMITED"
-  vl_panel_line "${C_OK}${auth_short}${C_PANEL} ${C_BRIGHT}@${VL_USER_LOGIN:-unlinked}${C_PANEL} ${C_MUTED}${G_SEP}${C_PANEL} $(vl_conn_color "$conn")${conn}${C_PANEL}"
-  vl_panel_line "${C_BRIGHT}TOTAL ${total}${C_PANEL} ${C_OK}RUN ${running}${C_PANEL} ${C_MUTED}STOP ${stopped}${C_PANEL} ${G_SEP} $(vl_ssh_health_badge "$ssh_h" "")"
-  vl_panel_line "${C_EMBER}$(vl_truncate "${VL_SEL_NAME:-none selected}" $(( VL_W - 16 )))${C_PANEL} $(vl_state_badge "$VL_SEL_STATE")"
+  local conn sbx_st rm cpu mem_p
+  conn="$(vl_state_get connection_status IDLE)"
+  sbx_st="${VL_SANDBOX_STATUS:-NONE}"
+  [[ "$conn" == "PAUSED" ]] && sbx_st="PAUSED"
+  rm="?"
+  [[ "${VL_AGENT_READY:-0}" == "1" ]] && rm="$(vl_telem_get root_mode '?')"
+  cpu="$(vl_telem_get cpu_pct -)"
+  mem_p="$(vl_telem_get mem_pct -)"
+  vl_panel_begin "VOIDLINK · OPENHANDS" "$(vl_telemetry_age_tag)"
+  vl_panel_line "$(vl_conn_color "$conn")$(vl_truncate "$conn" 16)${C_PANEL} ${G_SEP} $(vl_state_badge "$sbx_st") ${G_SEP} ${C_ICE}root:${rm}${C_PANEL}"
+  vl_panel_line "${C_MUTED}CPU ${cpu}% · MEM ${mem_p}% · IDLE $(vl_telem_get idle_s 0)s · VAULT ${VL_VAULT_MODE:-none}${C_PANEL}"
+  vl_panel_line "${C_CRIMSON}[1]${C_PANEL}Connect ${C_CRIMSON}[2]${C_PANEL}Term ${C_CRIMSON}[5]${C_PANEL}Pause ${C_CRIMSON}[6]${C_PANEL}Vault ${C_CRIMSON}[7]${C_PANEL}Ops ${C_CRIMSON}[?]${C_PANEL}Help"
   vl_panel_end
 }
 
 vl_render_notices() {
   local printed=0
-  if [[ -n "$VL_SELECTION_NOTICE" ]]; then
-    vl_notify WARN "$VL_SELECTION_NOTICE"
-    VL_SELECTION_NOTICE=""
-    printed=1
-  fi
-  if [[ -n "$VL_AUTH_NOTICE" ]]; then
+  if [[ -n "${VL_AUTH_NOTICE:-}" ]]; then
     vl_notify WARN "$VL_AUTH_NOTICE"
     VL_AUTH_NOTICE=""
     printed=1
   fi
-  if [[ -n "$VL_AUTH_WARNING" ]]; then
+  if [[ -n "${VL_AUTH_WARNING:-}" ]]; then
     vl_notify WARN "$VL_AUTH_WARNING"
+    VL_AUTH_WARNING=""
+    printed=1
+  fi
+  if [[ "${VL_LEGACY_PURGED:-0}" == "1" ]]; then
+    vl_notify INFO "Migrated from v2: removed all local GitHub Codespaces/PAT artifacts. Provider is now OpenHands."
+    VL_LEGACY_PURGED=0
     printed=1
   fi
   return "$printed"
 }
 
 vl_render_menu_list() {
-  local groups=([1]="SESSION" [3]="MACHINE CONTROL" [6]="INVENTORY & TELEMETRY" [10]="IDENTITY" [12]="SYSTEM")
+  local groups=([1]="SESSION" [5]="LIFECYCLE & PERSISTENCE" [7]="REMOTE COMPUTER" [10]="SYSTEM")
   local i desc_max
   vl_panel_begin "MAIN OPERATIONS" "1-12 / r / ?"
   for i in {1..12}; do
@@ -408,7 +476,7 @@ vl_render_menu_list() {
     fi
     desc_max=$(( VL_W - 36 ))
     if (( VL_COMPACT == 0 && desc_max >= 20 )); then
-      vl_panel_line "  ${C_CRIMSON}${C_BOLD}[$(printf '%02d' "$i")]${C_PANEL} ${C_BRIGHT}$(vl_pad_text "${VL_CMD_LABEL[$i]}" 33)${C_PANEL}${C_MUTED}${VL_CMD_DESC[$i]}${C_PANEL}"
+      vl_panel_line "  ${C_CRIMSON}${C_BOLD}[$(printf '%02d' "$i")]${C_PANEL} ${C_BRIGHT}$(vl_pad_text "${VL_CMD_LABEL[$i]}" 30)${C_PANEL}${C_MUTED}${VL_CMD_DESC[$i]}${C_PANEL}"
     else
       vl_panel_line "  ${C_CRIMSON}${C_BOLD}[$(printf '%02d' "$i")]${C_PANEL} ${C_TEXT}${VL_CMD_LABEL[$i]}${C_PANEL}"
     fi
@@ -427,7 +495,7 @@ vl_render_menu_grid() {
     local j=$(( i + 1 ))
     left="$(printf ' %b[%2d]%b %b%s' "$C_CRIMSON$C_BOLD" "$i" "$C_PANEL" "$C_TEXT" "${VL_CMD_SHORT[$i]}")"
     right="$(printf ' %b[%2d]%b %b%s' "$C_CRIMSON$C_BOLD" "$j" "$C_PANEL" "$C_TEXT" "${VL_CMD_SHORT[$j]}")"
-    if (( cell_w >= 24 )); then
+    if (( cell_w >= 25 )); then
       left="$(printf ' %b[%2d]%b %b%s' "$C_CRIMSON$C_BOLD" "$i" "$C_PANEL" "$C_BRIGHT" "${VL_CMD_LABEL[$i]}")"
       right="$(printf ' %b[%2d]%b %b%s' "$C_CRIMSON$C_BOLD" "$j" "$C_PANEL" "$C_BRIGHT" "${VL_CMD_LABEL[$j]}")"
     fi
@@ -450,32 +518,38 @@ vl_render_dashboard() {
 
   (( VL_LINES < 19 )) || printf '\n'
   if (( VL_LINES < 25 )); then
-    # Soft keyboard open / split-screen: ultra-compact HUD.
     vl_render_short_screen_hud
-  elif (( VL_COLS >= 76 )); then
-    # Side-by-side HUD cards: exact column math (LW+1) + 1 gap + (RW+1) = VL_COLS.
+  elif (( VL_COLS >= 82 )); then
     local avail=$(( VL_W > 96 ? 97 : VL_COLS )) lw rw
     lw=$(( (avail - 3) / 2 ))
     rw=$(( avail - 3 - lw ))
-    vl_render_side_by_side "$lw" "$rw" 1 vl_render_header_panel vl_render_overview_panel
-    if (( VL_LINES >= 31 )); then
-      printf '\n'
-      vl_render_side_by_side "$lw" "$rw" 1 vl_render_target_panel vl_render_ssh_panel
-    fi
-  else
-    # Narrow portrait phone: stacked cards with crisp 1-column readability.
-    vl_render_header_panel
+    vl_render_side_by_side "$lw" "$rw" 1 vl_render_header_panel vl_render_metrics_panel
     if (( VL_LINES >= 32 )); then
       printf '\n'
-      vl_render_ssh_panel
+      vl_render_side_by_side "$lw" "$rw" 1 vl_render_identity_panel vl_render_persistence_panel
+    fi
+    if (( VL_LINES >= 37 )); then
+      vl_render_lifecycle_panel
+    fi
+  else
+    vl_render_header_panel
+    printf '\n'
+    vl_render_metrics_panel
+    if (( VL_LINES >= 36 )); then
+      printf '\n'
+      vl_render_persistence_panel
+      printf '\n'
+      vl_render_lifecycle_panel
     fi
   fi
-  (( VL_LINES < 19 )) || printf '\n'
+  if (( VL_LINES >= 19 && VL_LINES < 37 )); then printf '\n'; fi
 
-  if (( use_grid )); then
-    vl_render_menu_grid
-  else
-    vl_render_menu_list
+  if (( VL_LINES >= 25 )); then
+    if (( use_grid )); then
+      vl_render_menu_grid
+    else
+      vl_render_menu_list
+    fi
   fi
   vl_render_notices || true
 }
@@ -484,52 +558,128 @@ vl_show_help() {
   vl_clear
   vl_panel_begin "VOIDLINK HELP & SHORTCUTS" "v${VOIDLINK_VERSION}"
   vl_panel_line "${C_BRIGHT}1-12 / 01-012${C_PANEL}  Execute dashboard operation (whitespace & CR safe)"
-  vl_panel_line "${C_BRIGHT}r / refresh   ${C_PANEL}  Revalidate token & refresh Codespace states"
-  vl_panel_line "${C_BRIGHT}? / h / help  ${C_PANEL}  Show this help screen"
-  vl_panel_line "${C_BRIGHT}q / 0 / 12    ${C_PANEL}  Exit application cleanly"
+  vl_panel_line "${C_BRIGHT}r / refresh   ${C_PANEL}  Re-probe OpenHands sandbox & live host telemetry"
+  vl_panel_line "${C_BRIGHT}logout        ${C_PANEL}  Remove local OpenHands key (remote computer untouched)"
+  vl_panel_line "${C_BRIGHT}q / 0 / 12    ${C_PANEL}  Exit controller (computer stays running / watchdog)"
   vl_panel_sep
-  vl_panel_line "${C_MUTED}1 Connect${C_PANEL}      Starts target if stopped, waits for tunnel, verifies sshd."
-  vl_panel_line "${C_MUTED}8 Terminal${C_PANEL}     Verified SSH shell, identity check, Git sync & file copy."
-  vl_panel_line "${C_MUTED}9 Reconnect${C_PANEL}    Resumes last SSH target with transport retries."
-  vl_panel_line "${C_MUTED}5 Create${C_PANEL}       Requires typed CREATE before any billable API call."
+  vl_panel_line "${C_MUTED}1 Connect${C_PANEL}      Reuses or resumes your OpenHands sandbox; burns 0 LLM tokens."
+  vl_panel_line "${C_MUTED}2 Terminal${C_PANEL}     Reattachable PTY or OpenSSH over WS. Network drops preserve work."
+  vl_panel_line "${C_MUTED}5 Lifecycle${C_PANEL}    Pauses ONLY after 2h true inactivity; never during active work."
+  vl_panel_line "${C_MUTED}6 Vault${C_PANEL}        Arm restic or HTTPS archive BEFORE relying on deletion survival."
   vl_panel_sep
-  vl_panel_line "${C_MUTED}Remote shell: type 'exit' or Ctrl+D to return to this dashboard.${C_PANEL}"
+  vl_panel_line "${C_WARN}OpenHands preserves disk across PAUSE/RESUME, NOT guaranteed on deletion.${C_PANEL}"
+  vl_panel_line "${C_MUTED}CLI: voidlink exec '<cmd>' | voidlink terminal [--root] | voidlink backup${C_PANEL}"
   vl_panel_line "${C_MUTED}Logs: ${LOG_FILE}${C_PANEL}"
-  vl_panel_line "${C_MUTED}Deleted Codespaces & unbacked-up data cannot be recovered.${C_PANEL}"
   vl_panel_end
   vl_pause
+}
+
+# Reads dashboard input with periodic live refresh so telemetry/uptime update without a keypress.
+vl_dashboard_read_input() {
+  local varname="$1" _vl_in="" rc=0 waited=0 slice=2
+  local prompt="  ${C_CRIMSON}${C_BOLD}VOIDLINK${C_RESET} ${C_MUTED}::${C_RESET} "
+  if [[ "${VOIDLINK_AUTO_REFRESH:-1}" != "1" ]] || ! vl_has_tty; then
+    vl_read_line "$prompt" _vl_in
+    rc=$?
+    printf -v "$varname" '%s' "$_vl_in"
+    return "$rc"
+  fi
+  # Print prompt ONCE: re-printing inside a `read -t` loop duplicates prompts on screen.
+  printf '%s' "$prompt" > /dev/tty 2>/dev/null || true
+  while :; do
+    _vl_in=""
+    rc=0
+    IFS= read -r -t "$slice" _vl_in < /dev/tty || rc=$?
+    if (( rc == 0 )); then
+      vl_touch_ui_activity
+      printf -v "$varname" '%s' "$_vl_in"
+      return 0
+    fi
+    if (( rc > 128 )); then
+      # NEVER redraw (or return 143) while the user has partially typed input: bash discards
+      # partial bytes on `read -t` timeout unless kept in $_vl_in. Wait for Enter instead.
+      if [[ -n "$_vl_in" ]]; then
+        # Re-inject already-read partial bytes into accumulator until newline arrives.
+        local _vl_acc="$_vl_in" _vl_more=""
+        while :; do
+          _vl_more=""
+          rc=0
+          IFS= read -r -t 30 _vl_more < /dev/tty || rc=$?
+          _vl_acc+="$_vl_more"
+          if (( rc == 0 )); then
+            vl_touch_ui_activity
+            printf -v "$varname" '%s' "$_vl_acc"
+            return 0
+          fi
+          if (( rc <= 128 )); then
+            printf '\n' > /dev/tty 2>/dev/null || true
+            return "$rc"
+          fi
+          if (( VL_REDRAW )); then
+            # Terminal resized mid-typing: finish reading line first; redraw happens next loop.
+            VL_REDRAW=0
+          fi
+        done
+      fi
+      if (( VL_REDRAW )); then
+        return 143
+      fi
+      waited=$(( waited + slice ))
+      if (( waited >= 5 )); then
+        return 143   # idle & nothing typed -> caller refreshes telemetry & redraws cleanly
+      fi
+      continue
+    fi
+    printf '\n' > /dev/tty 2>/dev/null || true
+    return "$rc"
+  done
 }
 
 vl_dashboard() {
   VL_EXIT_REQUESTED=0
   VL_INTERACTIVE_STARTED=1
-  if [[ "$VL_AUTH_STATUS" != "none" && "$VL_AUTH_STATUS" != "limited" ]]; then
-    vl_cs_refresh quiet || true
+  vl_dashboard_refresh_live 0
+  if [[ "${VL_AUTO_CONNECT_DONE:-0}" != "1" && -n "${VL_SANDBOX_ID:-}" && "${VL_AUTH_STATUS}" == "verified" ]]; then
+    VL_AUTO_CONNECT_DONE=1
+    # Silent background re-link if a computer already exists (does not auto-create billable VMs unasked).
+    if [[ "${VL_SANDBOX_STATUS:-}" == "RUNNING" ]]; then
+      vl_connect_computer 0 0 1 >/dev/null 2>&1 && vl_watchdog_start >/dev/null 2>&1 || true
+    fi
   fi
 
   local raw="" rc=0
   while (( ! VL_EXIT_REQUESTED )); do
+    vl_dashboard_refresh_live 0
     vl_render_dashboard
     VL_REDRAW=0
     (( VL_LINES < 19 )) || printf '\n'
     rc=0
-    vl_read_line "  ${C_CRIMSON}${C_BOLD}VOIDLINK${C_RESET} ${C_MUTED}::${C_RESET} " raw || rc=$?
+    vl_dashboard_read_input raw || rc=$?
+    if (( rc == 143 )); then
+      continue
+    fi
     if (( rc != 0 )); then
-      if (( rc > 128 )) && (( VL_REDRAW )); then
-        continue
-      fi
       printf '\n'
       vl_notify INFO "Input closed (EOF) — exiting VOIDLINK cleanly."
       break
     fi
 
+    # Optional ncurses popup launcher on 'm'/'menu' when dialog is installed.
+    if [[ "${raw,,}" == "m" || "${raw,,}" == "menu" ]] && vl_dialog_available; then
+      local -a ditems=()
+      local k
+      for k in {1..12}; do ditems+=("$k" "${VL_CMD_LABEL[$k]}"); done
+      if vl_dialog_menu "VOIDLINK OPERATIONS" "Select remote computer operation:" "${ditems[@]}"; then
+        raw="$VL_DIALOG_RESULT"
+      else
+        continue
+      fi
+    fi
+
     vl_normalize_command "$raw"
     rc=$?
     case "$rc" in
-      2)
-        # Blank Enter / stray newline from installer or dialog: just redraw.
-        continue
-        ;;
+      2) continue ;;
       1)
         vl_notify ERROR "Invalid option '${VL_NORM_RAW}'. Enter 1-12, 'r' to refresh, or '?' for help."
         sleep 1
@@ -546,6 +696,268 @@ vl_dashboard() {
   done
 
   vl_stop_spinner
-  printf '  %b%sVOIDLINK session terminated. Link closed.%b\n\n' "$C_GLOW" "" "$C_RESET"
+  printf '  %bVOIDLINK session terminated. Local link closed.%b\n\n' "$C_GLOW" "$C_RESET"
   return 0
+}
+
+# ---------------------------------------------------------------------------
+# Menu handlers 1..11
+# ---------------------------------------------------------------------------
+
+vl_menu_connect() {
+  if vl_connect_computer 1 0 1; then
+    vl_watchdog_start || true
+    vl_notify OK "Connected to OpenHands computer ${VL_SANDBOX_ID:0:16} · root=${VL_ROOT_MODE} · ssh=${VL_SSH_READY}."
+  else
+    vl_notify ERROR "Connect failed: ${VL_LAST_CONNECT_ERROR}"
+    VL_ERROR_SHOWN=1
+  fi
+  vl_pause
+}
+
+vl_menu_terminal() {
+  local choice=""
+  while true; do
+    vl_clear
+    vl_render_brand
+    printf '\n'
+    vl_panel_begin "INTERACTIVE TERMINAL & FILES" "REMOTE EXECUTION"
+    vl_kv "SSH TUNNEL" "$( (( VL_SSH_READY )) && printf '%b%s READY (port %s, pinned Ed25519)%b' "$C_OK" "$G_DOT_ON" "$VL_SSH_PORT" "$C_PANEL" || printf '%b%s' "$C_WARN" "${VL_SSH_STATUS_NOTE:-not provisioned yet}" )"
+    vl_kv "PTY BRIDGE" "${C_OK}Always available over WSS (reattach + 64KiB replay)${C_PANEL}"
+    vl_kv "ROOT MODE" "$(vl_root_badge "${VL_ROOT_MODE:-unknown}")"
+    vl_panel_end
+    printf '\n'
+    vl_panel_begin "SESSION TYPE" ""
+    vl_panel_line "  ${C_CRIMSON}[1]${C_PANEL} Interactive shell — OpenSSH over WSS ${C_MUTED}(~. to detach)${C_PANEL}"
+    vl_panel_line "  ${C_CRIMSON}[2]${C_PANEL} Interactive shell — Reattachable PTY over WSS"
+    vl_panel_line "  ${C_CRIMSON}[3]${C_PANEL} Root shell ${C_MUTED}(verified uid 0 via sudo; honest fallback)${C_PANEL}"
+    vl_panel_line "  ${C_CRIMSON}[4]${C_PANEL} Kali Linux environment ${C_MUTED}(chroot or PRoot rootfs)${C_PANEL}"
+    vl_panel_line "  ${C_CRIMSON}[5]${C_PANEL} SFTP file manager (interactive, zero local cache)"
+    vl_panel_line "  ${C_CRIMSON}[6]${C_PANEL} Copy file phone → sandbox (scp / streaming PUT)"
+    vl_panel_line "  ${C_CRIMSON}[7]${C_PANEL} Copy file sandbox → phone (explicit user export only)"
+    vl_panel_line "  ${C_CRIMSON}[8]${C_PANEL} List live / detached remote PTY sessions"
+    vl_panel_line "  ${C_MUTED}[0]${C_PANEL} Back"
+    vl_panel_end
+    vl_read_line "\n  ${C_CRIMSON}${C_BOLD}TERMINAL${C_RESET} ${C_MUTED}▸${C_RESET} " choice || return 0
+    choice="${choice//[$' \t\r']/}"
+    case "$choice" in
+      0|"") return 0 ;;
+      1|2|3)
+        vl_ensure_connected_ui || { vl_pause; continue; }
+        vl_clear
+        printf '  %b▒▒ VOIDLINK REMOTE SESSION — all execution inside OpenHands sandbox ▒▒%b\n' "$C_CRIMSON" "$C_RESET"
+        if [[ "$choice" == "1" ]]; then
+          if (( VL_SSH_READY )); then
+            vl_ssh_interactive "${VL_SSH_USER}" || true
+          else
+            vl_notify WARN "SSH unavailable (${VL_SSH_STATUS_NOTE:-unknown}); falling back to reattachable PTY."
+            vl_pty_interactive auto "" main || true
+          fi
+        elif [[ "$choice" == "2" ]]; then
+          vl_pty_interactive auto "" main || true
+        else
+          if (( VL_SSH_READY && VL_ROOT_SSH )); then
+            vl_ssh_interactive root || vl_pty_interactive root "" root || true
+          else
+            vl_pty_interactive root "" root || true
+          fi
+        fi
+        vl_note_shell_closed
+        vl_pause
+        ;;
+      4)
+        vl_ensure_connected_ui || { vl_pause; continue; }
+        vl_kali_enter || true
+        vl_pause
+        ;;
+      5)
+        vl_ensure_connected_ui || { vl_pause; continue; }
+        if (( VL_SSH_READY )); then
+          vl_clear
+          vl_notify INFO "SFTP commands: ls, cd, lcd, get <remote>, put <local>, bye"
+          vl_sftp_interactive "${VL_SSH_USER}" || true
+        else
+          vl_notify ERROR "SFTP requires in-sandbox sshd (${VL_SSH_STATUS_NOTE:-unavailable}). Use [6]/[7] streaming HTTP file copy instead."
+        fi
+        vl_pause
+        ;;
+      6|7)
+        vl_ensure_connected_ui || { vl_pause; continue; }
+        local lp="" rp=""
+        if [[ "$choice" == "6" ]]; then
+          vl_read_line "  Local phone file path: " lp || continue
+          vl_read_line "  Remote sandbox destination (abs path): " rp || continue
+          if [[ ! -f "$lp" ]]; then
+            vl_notify ERROR "Local file not found: $lp"
+          elif (( VL_SSH_READY )); then
+            vl_scp_upload "$lp" "$rp" && vl_notify OK "Uploaded $lp → sandbox:$rp"
+          else
+            vl_bridge_upload "$lp" "$rp" 600 >/dev/null && vl_notify OK "Streamed $lp → sandbox:$rp via HTTPS PUT"
+          fi
+        else
+          vl_read_line "  Remote sandbox file (abs path): " rp || continue
+          vl_read_line "  Local phone destination file: " lp || continue
+          if (( VL_SSH_READY )); then
+            vl_scp_download "$rp" "$lp" && vl_notify OK "Exported sandbox:$rp → $lp"
+          else
+            vl_bridge_download "$rp" "$lp" && vl_notify OK "Streamed sandbox:$rp → $lp via HTTPS GET"
+          fi
+        fi
+        vl_pause
+        ;;
+      8)
+        vl_ensure_connected_ui || { vl_pause; continue; }
+        local lst
+        lst="$(vl_bridge_req POST /pty/list '{}' 10 2>/dev/null || printf '{"sessions":[]}')"
+        vl_clear
+        vl_panel_begin "REMOTE PTY SESSIONS" "SANDBOX"
+        if [[ "$(jq -r '.sessions | length' <<< "$lst")" == "0" ]]; then
+          vl_panel_line "${C_MUTED}No live or detached PTY sessions.${C_PANEL}"
+        else
+          while IFS=$'\t' read -r sid spid usr cli ex fg det; do
+            vl_panel_line "${C_ICE}${sid}${C_PANEL} pid:${spid} user:${usr} clients:${cli} exit:${ex} fg:${fg} det:${det}s"
+          done < <(jq -r '.sessions[] | [.id, .pid, .actual_user, .clients, (.exit_code|tostring), (.foreground_pgid|tostring), .detached_s] | @tsv' <<< "$lst")
+        fi
+        vl_panel_end
+        vl_pause
+        ;;
+      *) vl_notify WARN "Choose 0-8."; sleep 1 ;;
+    esac
+  done
+}
+
+vl_menu_exec() {
+  local cmd="" as_root="n"
+  vl_panel_begin "REMOTE COMMAND" "SANDBOX BASH"
+  vl_panel_line "${C_MUTED}Runs inside OpenHands sandbox; output streamed back; nothing saved on phone.${C_PANEL}"
+  vl_panel_line "${C_MUTED}For long builds/installs prefer [2] Terminal or [7] Packages (reattachable).${C_PANEL}"
+  vl_panel_end
+  vl_read_line "  Remote command: " cmd || return 0
+  [[ -n "$cmd" ]] || return 0
+  vl_read_line "  Run with root/sudo? [y/N]: " as_root || as_root="n"
+  vl_ensure_connected_ui || { vl_pause; return 1; }
+  local root=0 rc=0
+  [[ "${as_root,,}" == "y" || "${as_root,,}" == "yes" ]] && root=1
+  printf '\n'
+  vl_remote_exec "$cmd" "$root" 300 || rc=$?
+  printf '\n'
+  if (( rc == 0 )); then
+    vl_notify OK "Remote command finished (exit=0)."
+  else
+    vl_notify WARN "Remote command exited with code $rc."
+  fi
+  vl_bridge_probe >/dev/null 2>&1 || true
+  vl_pause
+}
+
+vl_menu_disconnect() {
+  vl_disconnect_local
+  VL_AGENT_READY=0
+  vl_notify OK "Local link closed. Your OpenHands computer is STILL RUNNING (use [5] to pause)."
+  vl_pause
+}
+
+vl_menu_ops() {
+  vl_ensure_connected_ui || { vl_pause; return 1; }
+  vl_computer_ops_menu
+}
+
+vl_menu_replace() {
+  vl_ensure_connected_ui || { vl_pause; return 1; }
+  if [[ "${VL_VAULT_MODE:-none}" == "none" ]]; then
+    vl_notify WARN "Off-sandbox vault is NOT armed! Replacement loses installed packages & files."
+    vl_confirm "Open Vault setup [6] first instead?" "yes" && { vl_vault_menu; return 0; }
+    vl_confirm "Really replace computer WITHOUT an off-sandbox backup?" "yes" || return 0
+  else
+    vl_vault_prompt_password || return 1
+    vl_confirm "Snapshot current computer, provision a fresh OpenHands sandbox, and restore?" "yes" || return 0
+  fi
+  if vl_rotate_computer 1; then
+    vl_watchdog_start || true
+    vl_notify OK "Replacement computer verified online ($(vl_state_get recovery_status NONE))."
+  else
+    vl_notify ERROR "Replacement failed: ${VL_LAST_CONNECT_ERROR}"
+  fi
+  vl_pause
+}
+
+vl_menu_reconnect() {
+  vl_spinner_start "Re-probing OpenHands sandbox, session key & bridge"
+  if vl_recover_link_quiet && vl_bridge_ensure_ssh 1 1 >/dev/null 2>&1; then
+    vl_spinner_stop OK "Link repaired & verified (PTY + SSH/SFTP ready)."
+  elif [[ "${VL_AGENT_READY:-0}" == "1" ]]; then
+    vl_spinner_stop WARN "PTY bridge verified; SSH tunnel unavailable (${VL_SSH_STATUS_NOTE:-check sshd})."
+  else
+    vl_spinner_stop ""
+    if vl_connect_computer 1 0 1; then
+      vl_watchdog_start || true
+      vl_notify OK "Re-established full connection."
+    else
+      vl_notify ERROR "Reconnect failed: ${VL_LAST_CONNECT_ERROR}"
+    fi
+  fi
+  vl_pause
+}
+
+vl_menu_diagnostics() {
+  vl_clear
+  vl_render_brand
+  printf '\n'
+  vl_panel_begin "LIVE END-TO-END DIAGNOSTICS" "REAL PROBES"
+  vl_spinner_start "Running live diagnostics"
+  local key_ok="NO" cloud_ok="NO" rt_ok="NO" br_ok="NO" ssh_ok="NO" cmd_ok="NO" plat_idle="?"
+  if vl_auth_validate "${VL_OH_KEY:-}" keep >/dev/null 2>&1; then key_ok="PASS (${VL_KEY_SCOPE_NOTE})"; else key_ok="FAIL (${VL_LAST_HTTP_KIND})"; fi
+  if [[ "$key_ok" == PASS* ]] && vl_cloud_inspect >/dev/null 2>&1; then cloud_ok="PASS (${VL_SANDBOX_STATUS})"; else cloud_ok="${VL_SANDBOX_STATUS:-NONE}"; fi
+  if [[ -n "${VL_RUNTIME_URL:-}" ]] && vl_rt_alive; then
+    local sinfo
+    sinfo="$(vl_rt_server_info 2>/dev/null || true)"
+    plat_idle="$(jq -r '(.runtime_idle_timeout_seconds // 1200) | tostring' <<< "$sinfo" 2>/dev/null || printf '?')"
+    rt_ok="PASS (idle=${plat_idle}s)"
+  fi
+  if [[ -n "${VL_BRIDGE_BASIC:-}" ]] && vl_bridge_probe >/dev/null 2>&1; then
+    br_ok="PASS (agent $(vl_telem_get agent_version '?'), root=$(vl_telem_get root_mode '?'))"
+    local out
+    out="$(vl_remote_exec 'printf DIAG_OK' 0 10 2>/dev/null || true)"
+    [[ "$out" == *DIAG_OK* ]] && cmd_ok="PASS (exit=0)"
+    if (( VL_SSH_READY )); then
+      out="$(vl_ssh_exec "${VL_SSH_USER}" 'printf SSH_DIAG_OK' 15 2>/dev/null || true)"
+      [[ "$out" == SSH_DIAG_OK* ]] && ssh_ok="PASS (pinned ${VL_SSH_FINGERPRINT:0:19}…)" || ssh_ok="FAIL (re-run [9])"
+    else
+      ssh_ok="UNAVAILABLE (${VL_SSH_STATUS_NOTE:-not ensured})"
+    fi
+  fi
+  vl_spinner_stop OK "All live probes completed."
+
+  local cfg_bytes=0 state_bytes=0 app_bytes=0
+  local app_disp="${VOIDLINK_APP_DIR:-source}" cfg_disp="$VOIDLINK_HOME"
+  [[ -z "${HOME:-}" ]] || app_disp="${app_disp/#"$HOME"/\~}"
+  [[ -z "${HOME:-}" ]] || cfg_disp="${cfg_disp/#"$HOME"/\~}"
+  cfg_bytes="$(du -sk "$VOIDLINK_HOME" 2>/dev/null | awk '{print $1}' || printf '0')"
+  state_bytes="$(du -sk "$VOIDLINK_STATE_DIR" 2>/dev/null | awk '{print $1}' || printf '0')"
+  [[ -z "${VOIDLINK_APP_DIR:-}" || ! -d "${VOIDLINK_APP_DIR:-}" ]] || app_bytes="$(du -sk "$VOIDLINK_APP_DIR" 2>/dev/null | awk '{print $1}' || printf '0')"
+
+  vl_kv "API KEY" "$key_ok"
+  vl_kv "CLOUD VM" "$cloud_ok"
+  vl_kv "AGENT-SRV" "$rt_ok"
+  vl_kv "BRIDGE" "$br_ok"
+  vl_kv "EXEC PROBE" "$cmd_ok"
+  vl_kv "SSH PROBE" "$(vl_truncate "$ssh_ok" $(( VL_W - 18 )))"
+  vl_panel_end
+  printf '\n'
+  vl_panel_begin "PHONE FOOTPRINT" "CONTROLLER ONLY"
+  vl_kv "APP SIZE" "${app_bytes} KiB (${app_disp})"
+  vl_kv "CONFIG" "${cfg_bytes} KiB (${cfg_disp})"
+  vl_kv "STATE/LOGS" "${state_bytes} KiB (capped 128 KiB log rotation)"
+  vl_kv "SANDBOX DATA" "${C_OK}0 bytes cached — no workspace files stored on phone${C_PANEL}"
+  vl_kv "WS TRANSPORT" "$(vl_ws_transport 2>/dev/null || printf 'MISSING (pkg install websocat)')"
+  vl_panel_end
+  if vl_has_tty && [[ "${VOIDLINK_NO_PAUSE:-0}" != "1" ]]; then
+    printf '\n'
+    vl_privilege_report || true
+  fi
+  vl_pause
+}
+
+vl_menu_security() {
+  vl_auth_settings_menu
 }
