@@ -52,10 +52,10 @@ export PATH="$PREFIX/bin:/usr/bin:/bin"
 export VOIDLINK_NO_COLOR=1 VOIDLINK_NO_DIALOG=1 VOIDLINK_ANIM=0
 export VL_HARNESS_WORK="$WORK/h"
 
-# Hide host node AND websocat so installer MUST request `websocat` via pkg.
+# Hide host node, websocat AND python3 so installer MUST request `websocat` via pkg.
 rm -f "$WORK/h/usr/bin/node"
 mkdir -p "$WORK/restricted-bin"
-for tool in bash env python3 jq curl ssh ssh-keygen scp sftp tar sed base64 stty tput openssl awk grep sort find chmod head wc tr mktemp rm cp mv mkdir cat findmnt sudo du uname id stat sleep dirname readlink date; do
+for tool in bash env jq curl ssh ssh-keygen scp sftp tar sed base64 stty tput openssl awk grep sort find chmod head wc tr mktemp rm cp mv mkdir cat findmnt sudo du uname id stat sleep dirname readlink date; do
   rp="$(command -v "$tool" 2>/dev/null || true)"
   [[ -z "$rp" ]] || ln -sf "$rp" "$WORK/restricted-bin/$tool"
 done
@@ -98,6 +98,28 @@ if (( rc == 0 && cr_count == 0 && shebang_ok == 1 )) \
 else
   t_fail "install from shared dir" "rc=$rc cr_files=$cr_count shebang_ok=$shebang_ok out=$inst_out"
 fi
+
+# 4b. A device that already has python3 needs no extra package: stdlib client is enough.
+t_begin
+rm -f "$WORK/h/usr/bin/websocat" "$WORK/h/pkg_calls.log"
+rc=0
+py_inst="$(cd "$WORK/h/shared/VOIDLINK" && PATH="$PREFIX/bin:/usr/bin:/bin" VL_HARNESS_WORK="$WORK/h" \
+  VL_HARNESS_WS_CLIENT="$WORK/h/home/.local/share/voidlink/lib/ws_client.js" \
+  bash install.sh --no-launch 2>&1)" || rc=$?
+if (( rc == 0 )) && [[ -f "$HOME/.local/share/voidlink/lib/ws_client.py" ]] \
+  && ! grep -Eq '^install -y .*websocat' "$WORK/h/pkg_calls.log" 2>/dev/null; then
+  t_ok "python3-only device installs lib/ws_client.py and skips the websocat package"
+else
+  t_fail "python3-only install" "rc=$rc pkg=$(cat "$WORK/h/pkg_calls.log" 2>/dev/null) out=$(tail -3 <<< "$py_inst")"
+fi
+# Restore the no-WS-client scenario for the websocat-request assertion below.
+host_python3="$(command -v python3 2>/dev/null || true)"
+rm -f "$WORK/h/usr/bin/websocat" "$WORK/h/usr/bin/node" "$WORK/h/usr/bin/python3" "$WORK/h/pkg_calls.log"
+rc=0
+(cd "$WORK/h/shared/VOIDLINK" && PATH="$WORK/restricted-bin:$PREFIX/bin" VL_HARNESS_WORK="$WORK/h" \
+  VL_HARNESS_WS_CLIENT="$WORK/h/home/.local/share/voidlink/lib/ws_client.js" \
+  bash install.sh --no-launch) >/dev/null 2>&1 || rc=$?
+[[ -z "$host_python3" ]] || ln -sf "$host_python3" "$WORK/h/usr/bin/python3"
 
 # 5. pkg shim requested websocat + optional dialog, NEVER GitHub CLI (`gh`) or devcontainers
 t_begin

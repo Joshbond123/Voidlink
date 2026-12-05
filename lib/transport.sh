@@ -41,6 +41,26 @@ vl_ws_client_js_path() {
   printf '%s/ws_client.js' "$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
 }
 
+vl_ws_client_py_path() {
+  if [[ -n "${VOIDLINK_WS_CLIENT_PY:-}" && -f "${VOIDLINK_WS_CLIENT_PY}" ]]; then
+    printf '%s' "$VOIDLINK_WS_CLIENT_PY"
+    return 0
+  fi
+  printf '%s/ws_client.py' "$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
+}
+
+# websocat gained --ping-interval/--ping-timeout in 1.8; older builds abort on unknown flags.
+vl_ws_websocat_has_ping() {
+  if [[ -z "${VL_WS_WEBSOCAT_PING:-}" ]]; then
+    if websocat --help 2>&1 | grep -q -- '--ping-interval'; then
+      VL_WS_WEBSOCAT_PING=1
+    else
+      VL_WS_WEBSOCAT_PING=0
+    fi
+  fi
+  [[ "$VL_WS_WEBSOCAT_PING" == "1" ]]
+}
+
 vl_sha256_file() {
   if vl_have sha256sum; then
     sha256sum "$1" | awk '{print $1}'
@@ -511,6 +531,7 @@ vl_bridge_bootstrap() {
 
   VL_BRIDGE_TOKEN="$tok_remote"
   VL_BRIDGE_BASIC="$(printf 'voidlink:%s' "$VL_BRIDGE_TOKEN" | vl_base64_encode)"
+  VL_BRIDGE_AUTH_PLAIN="voidlink:$VL_BRIDGE_TOKEN"
 
   # Probe every ingress candidate until one answers /health through the public URL.
   local entry port last_error="" started_here
@@ -653,25 +674,30 @@ vl_bridge_ensure_ssh() {
   VL_KNOWN_HOSTS="$VL_RUNTIME_DIR/known_hosts"
   printf 'voidlink-sandbox %s\n' "$VL_SSH_HOST_PUB" | vl_atomic_write "$VL_KNOWN_HOSTS" || return 1
 
-  # Prepare token-reading WS ProxyCommand helper (0700) + 0600 auth file in tmpfs.
+  # Prepare token-reading WS ProxyCommand helper (0700) + 0600 credential file in tmpfs.
   local auth_file="$VL_RUNTIME_DIR/ws_auth" proxy="$VL_RUNTIME_DIR/ws_proxy.sh"
-  printf '%s' "$VL_BRIDGE_BASIC" | vl_atomic_write "$auth_file" || return 1
-  local ws_kind js
+  printf '%s' "${VL_BRIDGE_AUTH_PLAIN:-voidlink:$VL_BRIDGE_TOKEN}" | vl_atomic_write "$auth_file" || return 1
+  local ws_kind js py
   ws_kind="$(vl_ws_transport)" || return 1
   js="$(vl_ws_client_js_path)"
+  py="$(vl_ws_client_py_path)"
   local tunnel_url
   tunnel_url="$(vl_ws_url "${VL_WORKER_URL%/}/ws/tunnel?port=${VL_SSH_PORT}")"
   {
     printf '#!/usr/bin/env bash\n'
     printf 'set -u\n'
-    printf 'export WEBSOCAT_BASIC_AUTH VL_WS_BASIC\n'
-    printf 'IFS= read -r WEBSOCAT_BASIC_AUTH < %q\n' "$auth_file"
-    printf 'VL_WS_BASIC="$WEBSOCAT_BASIC_AUTH"\n'
-    if [[ "$ws_kind" == "websocat" ]]; then
-      printf 'exec websocat -b -E -q --ping-interval=20 --ping-timeout=45 %q\n' "$tunnel_url"
-    else
-      printf 'exec node %q %q\n' "$js" "$tunnel_url"
-    fi
+    printf 'IFS= read -r VL_AUTH < %q\n' "$auth_file"
+    printf 'VL_WS_BASIC="$(printf %%s "$VL_AUTH" | base64 | tr -d "\\r\\n")"\n'
+    printf 'export VL_WS_BASIC\n'
+    case "$ws_kind" in
+      websocat)
+        printf 'exec websocat -b -E -q'
+        vl_ws_websocat_has_ping && printf ' --ping-interval=20 --ping-timeout=45'
+        printf ' --basic-auth "$VL_AUTH" %q\n' "$tunnel_url"
+        ;;
+      python) printf 'exec python3 %q %q\n' "$py" "$tunnel_url" ;;
+      *)      printf 'exec node %q %q\n' "$js" "$tunnel_url" ;;
+    esac
   } > "$proxy"
   chmod 700 "$proxy"
   VL_PROXY_SCRIPT="$proxy"
@@ -710,30 +736,65 @@ vl_ws_url() {
   esac
 }
 
-vl_ws_run() {
+# Client argv for the active transport. websocat is the only client that cannot take the
+# credential through the environment: its --basic-auth flag wants plain `user:password`
+# (websocat base64-encodes it itself) and there is no WEBSOCAT_* env hook for it.
+vl_ws_client_argv() {
   local ws_url="$1" kind
-  kind="$(vl_ws_transport)" || {
-    printf 'VOIDLINK: install websocat (pkg install websocat) or nodejs-lts >=22\n' >&2
-    return 127
-  }
+  kind="$(vl_ws_transport)" || return 127
   VL_WS_KIND="$kind"
-  if [[ "$kind" == "websocat" ]]; then
-    WEBSOCAT_BASIC_AUTH="${VL_BRIDGE_BASIC}" exec websocat -b -E -q --ping-interval=20 --ping-timeout=45 "$ws_url"
+  case "$kind" in
+    websocat)
+      [[ -n "${VL_BRIDGE_AUTH_PLAIN:-}" ]] || { printf 'VOIDLINK: bridge credentials not loaded\n' >&2; return 96; }
+      local -a f=(-b -E)
+      [[ "${VL_WS_DEBUG:-0}" == "1" ]] && f+=(-v) || f+=(-q)
+      vl_ws_websocat_has_ping && f+=(--ping-interval=20 --ping-timeout=45)
+      printf '%s\0' websocat "${f[@]}" --basic-auth "$VL_BRIDGE_AUTH_PLAIN" "$ws_url"
+      ;;
+    node)
+      printf '%s\0' node "$(vl_ws_client_js_path)" "$ws_url"
+      ;;
+    python)
+      printf '%s\0' python3 "$(vl_ws_client_py_path)" "$ws_url"
+      ;;
+    *) return 127 ;;
+  esac
+}
+
+vl_ws_run() {
+  local ws_url="$1"
+  local -a argv=()
+  mapfile -d '' -t argv < <(vl_ws_client_argv "$ws_url") || return 127
+  (( ${#argv[@]} > 0 )) || return 127
+  export VL_WS_BASIC="${VL_BRIDGE_BASIC:-}"
+  exec "${argv[@]}"
+}
+
+# Explain a WebSocket failure in terms the operator can act on (never prints credentials).
+vl_ws_failure_hint() {
+  local rc="${1:-1}" kind="${VL_WS_KIND:-$(vl_ws_transport 2>/dev/null || printf '?')}"
+  if vl_bridge_probe >/dev/null 2>&1; then
+    printf 'bridge reachable over HTTPS, but the %s WebSocket client failed (rc=%s)' "$kind" "$rc"
+    case "$kind" in
+      websocat) printf '; try VOIDLINK_TEST_WS_TRANSPORT=python (or node) to isolate the client' ;;
+      *)        printf '; try VOIDLINK_WS_DEBUG=1 for the handshake trace' ;;
+    esac
   else
-    VL_WS_BASIC="${VL_BRIDGE_BASIC}" exec node "$(vl_ws_client_js_path)" "$ws_url"
+    printf 'bridge HTTPS probe failed: %s' "${VL_LAST_HTTP_ERROR:-${VL_LAST_HTTP_KIND:-unknown}}"
+    if [[ "${VL_LAST_HTTP_KIND:-}" == "http_401" || "${VL_LAST_HTTP_ERROR:-}" == *401* ]]; then
+      printf ' (bridge token rejected — run option [9] Reconnect)'
+    fi
   fi
 }
 
 # Non-exec variant so callers can inspect exit status / run reconnect loops.
 vl_ws_connect_stream() {
-  local ws_url="$1" kind
-  kind="$(vl_ws_transport)" || return 127
-  VL_WS_KIND="$kind"
-  if [[ "$kind" == "websocat" ]]; then
-    WEBSOCAT_BASIC_AUTH="${VL_BRIDGE_BASIC}" websocat -b -E -q --ping-interval=20 --ping-timeout=45 "$ws_url"
-  else
-    VL_WS_BASIC="${VL_BRIDGE_BASIC}" node "$(vl_ws_client_js_path)" "$ws_url"
-  fi
+  local ws_url="$1"
+  local -a argv=()
+  mapfile -d '' -t argv < <(vl_ws_client_argv "$ws_url") || return 127
+  (( ${#argv[@]} > 0 )) || return 127
+  export VL_WS_BASIC="${VL_BRIDGE_BASIC:-}"
+  "${argv[@]}"
 }
 
 vl_ssh_opts() {
@@ -962,6 +1023,10 @@ vl_pty_interactive() {
     if (( ws_rc == 130 )) || [[ "${VL_USER_DETACH:-0}" == "1" ]]; then
       VL_LAST_PTY_EXIT=0
       break
+    fi
+
+    if (( ws_rc != 0 && attempt == 0 )); then
+      printf '\r\n\033[1;38;2;255;42;77m[VOIDLINK]\033[0m %s\r\n' "$(vl_ws_failure_hint "$ws_rc")" > /dev/tty 2>/dev/null || true
     fi
 
     attempt=$(( attempt + 1 ))

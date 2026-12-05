@@ -97,14 +97,18 @@ for cmd in curl jq ssh ssh-keygen sftp scp stty base64 tar sed tput; do
   fi
 done
 
-# WebSocket transport: prefer Termux `websocat` (~5 MiB, native TLS+Basic auth via env).
-# Accept Node >=22 global WebSocket as a valid alternative when websocat is absent.
+# WebSocket transport: node >=22 (no secrets on argv) -> websocat -> python3 (stdlib client).
+# Only ask pkg for websocat when none of the three is usable.
 have_ws=0
-if command -v websocat >/dev/null 2>&1; then
-  have_ws=1
-elif command -v node >/dev/null 2>&1; then
+if command -v node >/dev/null 2>&1; then
   nmaj="$(node -p 'parseInt(process.versions.node.split(".")[0],10)' 2>/dev/null || printf '0')"
   [[ "$nmaj" =~ ^[0-9]+$ ]] && (( nmaj >= 22 )) && have_ws=1
+fi
+if (( ! have_ws )) && command -v websocat >/dev/null 2>&1; then
+  have_ws=1
+fi
+if (( ! have_ws )) && command -v python3 >/dev/null 2>&1; then
+  have_ws=1
 fi
 if (( ! have_ws )); then
   missing_pkgs+=("websocat")
@@ -154,6 +158,7 @@ rm -rf -- "$STAGE_DIR"
 cp "$SOURCE_DIR/bin/voidlink" "$STAGE_DIR/bin/voidlink"
 cp "$SOURCE_DIR"/lib/*.sh "$STAGE_DIR/lib/"
 cp "$SOURCE_DIR/lib/ws_client.js" "$STAGE_DIR/lib/ws_client.js"
+cp "$SOURCE_DIR/lib/ws_client.py" "$STAGE_DIR/lib/ws_client.py"
 cp "$SOURCE_DIR/sandbox/vl_agent" "$STAGE_DIR/sandbox/vl_agent"
 if [[ -f "$SOURCE_DIR/assets/voidlink-wallpaper.png" ]]; then
   cp "$SOURCE_DIR/assets/voidlink-wallpaper.png" "$STAGE_DIR/assets/voidlink-wallpaper.png"
@@ -176,7 +181,7 @@ normalize_script() {
 for f in "$STAGE_DIR/bin/voidlink" "$STAGE_DIR"/lib/*.sh; do
   normalize_script "$f"
 done
-sed -i 's/\r$//' "$STAGE_DIR/lib/ws_client.js" "$STAGE_DIR/sandbox/vl_agent"
+sed -i 's/\r$//' "$STAGE_DIR/lib/ws_client.js" "$STAGE_DIR/lib/ws_client.py" "$STAGE_DIR/sandbox/vl_agent"
 if [[ -f "$STAGE_DIR/uninstall.sh" ]]; then
   normalize_script "$STAGE_DIR/uninstall.sh"
   sed -i \

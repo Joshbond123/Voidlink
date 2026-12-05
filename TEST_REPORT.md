@@ -257,3 +257,94 @@ connection/dashboard/wallpaper scope of this branch.
   rendering of `assets/voidlink-wallpaper.png` on a handset (`termux-wallpaper -f`) needs a device.
 - **Live OpenHands key** is read from `/tmp/.voidlink_test_oh_key` (mode `0600`) for the live suites;
   it is never echoed, never written to `state.json`, and never committed.
+
+---
+
+## 8. v3.0.2 verification — `websocat: error running` / SSH probe failure (2026-12-05, UTC)
+
+**Reported symptom (Termux, real device):**
+
+```
+[WARN] SSH unavailable (sshd listening but end-to-end key auth probe failed); falling back to reattachable PTY.
+[VOIDLINK] PTY "main" — Ctrl-] detaches (keeps session running); type exit to close.
+websocat: error running
+```
+
+### 8.1 Root cause (third, independent defect)
+
+`/ws/pty` and `/ws/tunnel` require HTTP Basic `voidlink:<bridge token>`. VOIDLINK launched
+`websocat` with `WEBSOCAT_BASIC_AUTH=<base64>` in the environment. **websocat has no such
+environment variable** (`strings websocat | grep WEBSOCAT_` shows only `WEBSOCAT_URI` /
+`WEBSOCAT_CLIENT`), so the upgrade request went out unauthenticated. Reproduced against the real
+sandbox with websocat 1.13.0:
+
+```
+websocat: WebSocketError: Received unexpected status code (401 Unauthorized)
+websocat: error running
+```
+
+The same invocation sat inside the generated SSH `ProxyCommand`, which is why SSH also degraded with
+`sshd listening but end-to-end key auth probe failed` — sshd was healthy, its tunnel client was not
+authenticating.
+
+A second, silent half of the bug: `websocat --basic-auth` **base64-encodes its argument itself**
+(the `--help` text "base64-encoded parameter" is misleading). Passing the already-encoded
+`VL_BRIDGE_BASIC` produced `Basic <base64(base64(user:pass))>` → still `401`.
+
+The Termux harness masked both halves: its `websocat` shim ignored arguments and always delegated to
+the Node client, so no test ever exercised websocat's real auth semantics.
+
+### 8.2 Fixes implemented
+
+- `lib/transport.sh`
+  - `vl_ws_client_argv` (**new**): single source of truth for the client argv per transport.
+  - `websocat` is now invoked as `websocat -b -E -q --basic-auth "voidlink:<token>" "$url"`
+    (plain `user:pass`, no env var). `--ping-interval/--ping-timeout` are added only when
+    `websocat --help` advertises them.
+  - SSH `ProxyCommand` reads the plain credential from a `0600` tmpfs file at connect time and
+    derives the base64 form for the env-based clients, so no credential is baked into the script.
+  - `vl_ws_failure_hint` (**new**): a failed PTY stream now prints an actionable line —
+    bridge reachable vs. `HTTP 401 (bridge token rejected — run option [9] Reconnect)` — instead of
+    leaving `websocat: error running` as the only clue.
+  - `VL_BRIDGE_AUTH_PLAIN` added and cleared alongside the other secrets.
+- `lib/ws_client.py` (**new**): stdlib-only WebSocket client (`ssl`/`socket`/`select`, no pip).
+  Enables Termux devices without node/websocat, keeps credentials off argv, and reports
+  `WebSocket handshake rejected: HTTP/1.1 401 Unauthorized (Www-Authenticate: Basic realm="voidlink-agent")`.
+- `lib/core.sh` — transport order is now `node ≥22` → `websocat` → `python3`; `install.sh` only asks
+  `pkg` for websocat when none of the three exists, and installs `lib/ws_client.py`.
+- `tests/termux_harness.sh` — the websocat shim now reproduces real semantics (parses
+  `--basic-auth`, base64-encodes it, fails with `401 … websocat: error running` when absent), so
+  this class of bug cannot pass CI again.
+- `tests/test_unit.sh` — 4 new checks: transport order, `--basic-auth` plain-value argv,
+  python client argv, stdlib-only client.
+- `tests/test_installer.sh` — python3-only device installs without the websocat package; bare
+  device still requests it.
+- `tests/test_live_sandbox_ops.sh` — runs a real command through the sandbox PTY over **each**
+  available transport.
+
+### 8.3 Live evidence (real OpenHands Cloud sandbox, real websocat 1.13.0)
+
+| Check | Result |
+|---|---|
+| `tests/test_live_sandbox_ops.sh` | 22/22 (node, websocat **and** python PTY execution all PASS) |
+| `voidlink terminal` forced through `websocat` | sandbox prompt + `echo TERMUX_LIKE_OK_websocat; id -u` → `10001` |
+| `voidlink terminal` with **only** websocat on `PATH` (no node/python3 — the reported device shape) | shell prompt, command executed inside the sandbox |
+| `voidlink terminal` forced through `python3` | shell prompt, command executed |
+| SSH-over-WS (`vl_ssh_exec`) via websocat / python / node | `ssh_ready=1`, uid `10001` for all three |
+| Wrong credential against `/ws/pty` | `WebSocket handshake rejected: HTTP/1.1 401 Unauthorized` (explicit, not `error running`) |
+
+### 8.4 Suite results
+
+| Suite | Checks | Passed | Failed |
+|---|---:|---:|---:|
+| ShellCheck `-S warning` (all shell files) | — | — | **0 issues** |
+| `tests/test_unit.sh` | 74 | 74 | 0 |
+| `tests/test_agent_protocol.py` | 40 | 38 | **2 (pre-existing, reproduced on `eb94745`)** |
+| `tests/test_cloud_local.sh` | 13 | 13 | 0 |
+| `tests/test_installer.sh` | 9 | 9 | 0 |
+| `tests/test_wallpaper.sh` | 7 | 7 | 0 |
+| `tests/test_integration_pty.py` | 33 | 33 | 0 |
+| `tests/test_live_sandbox_ops.sh` (real Cloud sandbox) | 22 | 22 | 0 |
+
+**Not verified here:** a physical Android handset. The websocat-only `PATH` run above is the closest
+available reproduction of the reported device; `pkg install websocat` itself still needs a device.

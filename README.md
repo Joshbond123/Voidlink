@@ -27,7 +27,7 @@ VOIDLINK turns your Android phone into a lightweight cyberpunk controller for a 
 │    ├─ lib/lifecycle.sh  Keepalive, safe pause/resume, true-idle guard  │
 │    ├─ lib/transport.sh  WSS SSH/SFTP/SCP, reattachable PTY, REST exec  │
 │    ├─ lib/vault.sh      restic / VLE1 HTTPS archive orchestration      │
-│    └─ websocat (or Node ≥22 lib/ws_client.js)   env-only Basic auth    │
+│    └─ node≥22 / websocat / python3 WS client    env Basic auth        │
 └──────┬──────────────────────────┬──────────────────────────┬───────────┘
        │ HTTPS Bearer + X-Org-Id  │ X-Session-API-Key        │ WSS Basic (TLS)
        ▼                          ▼                          ▼
@@ -75,7 +75,7 @@ Optional matching OLED phone wallpaper: [`assets/voidlink-wallpaper.png`](assets
 - An **OpenHands Cloud account** and API key (<https://app.all-hands.dev/settings/api-keys>), or a compatible self-hosted OpenHands API base.
 - Packages installed automatically by `install.sh` when missing:
   - **Required:** `curl`, `jq`, `openssh` (`ssh`, `ssh-keygen`, `sftp`, `scp`), `coreutils` (`stty`, `base64`), `tar`, `sed`, `ncurses-utils` (`tput`)
-  - **WebSocket client:** `websocat` (preferred, ~5 MiB native TLS client). If `node` ≥ 22 is already installed, its built-in global `WebSocket` is used via `lib/ws_client.js` instead.
+  - **WebSocket client:** `node` ≥ 22 (`lib/ws_client.js`) is used first when present, then `websocat`, then `python3` (`lib/ws_client.py`, stdlib only). All three speak the same binary pipe, so any one of them is enough for SSH-over-WS and PTY.
   - **Optional:** `dialog` (ncurses popups; if absent or `--no-dialog` is set, VOIDLINK uses its built-in ANSI cyberpunk TUI).
   - **Not required:** `gh`, `git`, Python, root, or `proot-distro` on the phone. Python 3 runs **inside** the OpenHands sandbox.
 
@@ -242,6 +242,28 @@ Bootstrap also verifies *what* is listening before trusting it:
 Diagnostics ([10]) shows the resolved `BRIDGE` line as `PASS (WORKER_1:12000, agent 3.0.0,
 root=sudo)` plus a live `pty` probe, so a degraded link is visible instead of hidden.
 
+### WebSocket client selection (why `websocat: error running` happened)
+
+`/ws/pty` and `/ws/tunnel` are protected by HTTP Basic (`voidlink:<bridge token>`). Each client
+takes that credential differently, and getting it wrong produces the same opaque error:
+
+| Client | Credential transport | Notes |
+|---|---|---|
+| `node` ≥ 22 (`lib/ws_client.js`) | `VL_WS_BASIC` env (base64 `user:pass`) | preferred; nothing secret on argv |
+| `python3` (`lib/ws_client.py`) | `VL_WS_BASIC` env (base64 `user:pass`) | stdlib only, no pip installs |
+| `websocat` | `--basic-auth user:password` **on argv** | websocat base64-encodes it itself; there is **no** `WEBSOCAT_BASIC_AUTH` env hook |
+
+`websocat` was previously launched with a `WEBSOCAT_BASIC_AUTH` environment variable, which
+websocat ignores — the handshake went out unauthenticated, the ingress answered
+`401 Unauthorized`, and websocat reported only `websocat: error running`. The same broken
+invocation sat in the SSH `ProxyCommand`, which is why SSH also degraded to PTY-only with
+`sshd listening but end-to-end key auth probe failed`.
+
+Selection order is `node` → `websocat` → `python3`. A failed PTY stream now prints an actionable
+line (bridge reachable vs. `HTTP 401` token rejection) instead of leaving the raw client error as
+the only clue, and `VOIDLINK_WS_DEBUG=1` turns on the handshake trace
+(`VOIDLINK_TEST_WS_TRANSPORT=websocat|node|python` pins a specific client).
+
 ---
 
 ## Lifecycle, keepalive, and safe replacement
@@ -282,7 +304,7 @@ OpenHands sandboxes preserve `/home` and `/workspace` across pause/resume, but V
 
 ## Security model & local file layout
 
-- **No secrets in `argv` or logs:** `curl` reads headers/bodies via `--config -` on stdin, so API keys, `X-Session-API-Key`, Basic tokens, and vault passphrases never appear in `/proc/<pid>/cmdline` or `ps`. `websocat` / `ws_client.js` receive Basic credentials via environment/file descriptors only. `vl_redact` scrubs keys, tokens, `AWS_*`, `RESTIC_PASSWORD`, and URL credentials before writing logs or errors.
+- **No secrets in `argv` or logs:** `curl` reads headers/bodies via `--config -` on stdin, so API keys, `X-Session-API-Key`, Basic tokens, and vault passphrases never appear in `/proc/<pid>/cmdline` or `ps`. `ws_client.js` / `ws_client.py` receive Basic credentials through the environment, and the SSH `ProxyCommand` re-reads them from a `0600` file at connect time. `websocat` is the one exception: it has no env/header-file hook, so it must be handed `--basic-auth user:password` on argv (per-process, same-uid readable only); prefer `node`/`python3` when either is installed. `vl_redact` scrubs keys, tokens, `AWS_*`, `RESTIC_PASSWORD`, and URL credentials before writing logs or errors.
 - **RAM/tmpfs-only session material:** `session_api_key` and the per-sandbox bridge token are **never** written to `state.json` or telemetry caches (defensive key-stripping on every state merge). Telemetry caches are marked stale instead of inventing live metrics when offline.
 - **Subshell-safe HTTP errors:** `vl_http_request` persists sanitized status (`code`, `kind`, `error[:240]`) to `$VL_RUNTIME_DIR/http_last` (`0600`, atomic `mv` inside a private `0700` `mktemp -d` directory) so errors captured through `$(...)` subshells still surface accurate `401`/`403`/`404`/TLS diagnostics and trigger v0 fallback correctly.
 - **Strict URL allowlist:** only `https://` / `wss://` remote endpoints (and `http://` / `ws://` on loopback for local tests) are permitted.

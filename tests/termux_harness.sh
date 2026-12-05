@@ -50,9 +50,29 @@ if [[ "${1:-}" == "install" ]]; then
         if [[ "${VL_HARNESS_PROVIDE_WEBSOCAT:-1}" == "1" && ! -e "$VL_HARNESS_WORK/usr/bin/websocat" ]]; then
           cat > "$VL_HARNESS_WORK/usr/bin/websocat" <<'WS'
 #!/usr/bin/env bash
-# Harness websocat shim: records argv/env usage and delegates binary frames to Node WebSocket.
+# Harness websocat shim. Mirrors websocat 1.13 semantics that matter for auth:
+#   * --basic-auth takes PLAIN `user:password` and websocat base64-encodes it itself
+#   * there is no WEBSOCAT_BASIC_AUTH env hook: without --basic-auth the handshake is 401
+#   * -b/-E/-q/--ping-* are accepted; anything else is a hard argument error
 printf '%s\n' "$*" >> "${VL_HARNESS_WORK}/websocat_calls.log"
-exec node "${VL_HARNESS_WS_CLIENT:?}" "$@"
+basic=""; url=""
+while (( $# )); do
+  case "$1" in
+    --basic-auth) basic="${2:-}"; shift 2 ;;
+    -b|-E|-q|--ping-interval=*|--ping-timeout=*) shift ;;
+    --ping-interval|--ping-timeout) shift 2 ;;
+    -*) printf 'websocat: error: unexpected argument %s\n' "$1" >&2; exit 2 ;;
+    *) url="$1"; shift ;;
+  esac
+done
+if [[ -z "$basic" || -z "$url" ]]; then
+  printf 'websocat: WebSocketError: Received unexpected status code (401 Unauthorized)\n' >&2
+  printf 'websocat: error running\n' >&2
+  exit 1
+fi
+VL_WS_BASIC="$(printf '%s' "$basic" | base64 | tr -d '\r\n')"
+export VL_WS_BASIC
+exec node "${VL_HARNESS_WS_CLIENT:?}" "$url"
 WS
           chmod 755 "$VL_HARNESS_WORK/usr/bin/websocat"
         fi
