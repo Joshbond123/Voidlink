@@ -179,6 +179,35 @@ mk="$(vl_bridge_req GET '/file?path=/tmp/vl_live_ops_marker' '' 10 2>/dev/null |
 check "command typed through the PTY executed in the sandbox" \
   "$([[ "$mk" == *PTY_REATTACH_OK* ]] && echo 1 || echo 0)" "pid=$pid1"
 
+echo "== Live sandbox ops: WebSocket transports (real PTY command execution) =="
+# Each available client must authenticate, attach to the sandbox PTY and run a command there.
+# This is the path Termux uses: API key -> sandbox -> worker -> wss://.../ws/pty.
+for kind in node websocat python; do
+  case "$kind" in
+    node)
+      vl_have node || continue
+      nmaj="$(node -p 'parseInt(process.versions.node.split(".")[0],10)' 2>/dev/null || printf 0)"
+      [[ "$nmaj" =~ ^[0-9]+$ ]] && (( nmaj >= 22 )) || continue
+      ;;
+    websocat) vl_have websocat || continue ;;
+    python)   vl_have python3 || continue ;;
+  esac
+  kid="live-ws-$kind"
+  kresp="$(vl_bridge_req POST /pty/open "$(jq -nc --arg id "$kid" '{id:$id,user:"auto",cols:100,rows:30}')" 20 2>/dev/null || true)"
+  if ! jq -e '.ok == true' <<< "$kresp" >/dev/null 2>&1; then
+    check "PTY over $kind executes a command in the sandbox" 0 "pty open failed: $kresp"
+    continue
+  fi
+  kurl="$(vl_ws_url "${VL_WORKER_URL%/}/ws/pty?id=${kid}&replay=1")"
+  kargv=()
+  mapfile -d '' -t kargv < <(VOIDLINK_TEST_WS_TRANSPORT="$kind" vl_ws_client_argv "$kurl")
+  kout="$( { printf 'echo VL_%s_OK; id -u\r' "$kind"; sleep 3; } \
+    | VL_WS_BASIC="$VL_BRIDGE_BASIC" VL_WS_CLOSE_ON_EOF=1 timeout 25 "${kargv[@]}" 2>&1 )" || true
+  check "PTY over $kind executes a command in the sandbox" \
+    "$([[ "$kout" == *"VL_${kind}_OK"* ]] && echo 1 || echo 0)" "tail=$(printf '%s' "$kout" | tr -d '\r' | tail -3 | tr '\n' '|')"
+  vl_bridge_req POST /pty/signal "$(jq -nc --arg id "$kid" '{id:$id,signal:"SIGKILL"}')" 8 >/dev/null 2>&1 || true
+done
+
 echo "== Live sandbox ops: forced reconnect (worker re-resolution) =="
 export VL_BRIDGE_BASIC=""
 VL_WORKER_URL=""

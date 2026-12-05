@@ -278,6 +278,7 @@ vl_rotate_computer() {
   VL_SESSION_KEY=""
   VL_BRIDGE_TOKEN=""
   VL_BRIDGE_BASIC=""
+  VL_BRIDGE_AUTH_PLAIN=""
   vl_connect_computer 1 1 1 || rc=$?
   if (( rc == 0 )) && [[ -n "$old_sbx" && "$old_sbx" != "${VL_SANDBOX_ID:-}" ]]; then
     vl_log INFO "Pausing replaced sandbox $old_sbx to stop compute billing (disk retained)"

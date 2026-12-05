@@ -40,6 +40,7 @@ VL_ACTIVE_KEY_SOURCE="none"
 VL_ORG_ID=""                 # Optional X-Org-Id (personal org -> omitted unless needed)
 VL_SESSION_KEY=""            # Ephemeral sandbox session_api_key — NEVER written to flash
 VL_BRIDGE_TOKEN=""           # Ephemeral in-sandbox agent token — NEVER written to flash
+VL_BRIDGE_AUTH_PLAIN=""      # "voidlink:<token>" for clients that only accept plain user:pass
 VL_CLEANED_UP=0
 VL_EXIT_CODE=0
 VL_SPINNER_PID=""
@@ -344,6 +345,7 @@ vl_cleanup() {
   VL_SESSION_KEY=""
   VL_BRIDGE_TOKEN=""
   VL_BRIDGE_BASIC=""
+  VL_BRIDGE_AUTH_PLAIN=""
   if [[ "${VL_INTERACTIVE_STARTED:-0}" == "1" ]]; then
     vl_restore_terminal
   fi
@@ -372,14 +374,11 @@ vl_install_traps() {
   fi
 }
 
-# True when a WebSocket transport exists locally (websocat preferred, node >=22 fallback).
+# Active WebSocket transport: node >=22 (no argv secrets) -> websocat -> python3 (stdlib).
+# websocat is last-resort for credential handling: it only accepts `user:password` on argv.
 vl_ws_transport() {
   if [[ -n "${VOIDLINK_TEST_WS_TRANSPORT:-}" ]]; then
     printf '%s' "$VOIDLINK_TEST_WS_TRANSPORT"
-    return 0
-  fi
-  if vl_have websocat; then
-    printf 'websocat'
     return 0
   fi
   if vl_have node; then
@@ -390,6 +389,14 @@ vl_ws_transport() {
       return 0
     fi
   fi
+  if vl_have websocat; then
+    printf 'websocat'
+    return 0
+  fi
+  if vl_have python3; then
+    printf 'python'
+    return 0
+  fi
   return 1
 }
 
@@ -399,7 +406,7 @@ vl_check_deps() {
     vl_have "$bin" || missing+=("$bin")
   done
   if ! vl_ws_transport >/dev/null 2>&1; then
-    missing+=("websocat")
+    missing+=("websocat")   # or nodejs-lts >=22 / python3; websocat is the smallest install
   fi
   if (( ${#missing[@]} > 0 )); then
     printf 'VOIDLINK: missing required dependencies: %s\n' "${missing[*]}" >&2

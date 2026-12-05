@@ -292,16 +292,15 @@ if (( card_ok == 1 )); then t_ok; fi
 
 echo "== Unit 5: WebSocket transport detection & lifecycle no-replace guard =="
 
-t_begin "vl_ws_transport prefers websocat, accepts node>=22, rejects node<22 or missing"
+t_begin "vl_ws_transport: node>=22 first, then websocat, then python3; node<22 rejected"
 mkdir -p "$WORK/fakebin"
+VOIDLINK_TEST_WS_TRANSPORT=""
 cat > "$WORK/fakebin/websocat" <<'EOF'
 #!/bin/bash
 exit 0
 EOF
 chmod 755 "$WORK/fakebin/websocat"
-VOIDLINK_TEST_WS_TRANSPORT=""
 ws1="$(PATH="$WORK/fakebin" vl_ws_transport 2>/dev/null || true)"
-rm -f "$WORK/fakebin/websocat"
 cat > "$WORK/fakebin/node" <<'EOF'
 #!/bin/bash
 echo 21
@@ -310,7 +309,61 @@ chmod 755 "$WORK/fakebin/node"
 ws2="$(PATH="$WORK/fakebin" vl_ws_transport 2>/dev/null || true)"
 sed -i 's/echo 21/echo 22/' "$WORK/fakebin/node"
 ws3="$(PATH="$WORK/fakebin" vl_ws_transport 2>/dev/null || true)"
-if [[ "$ws1" == "websocat" && -z "$ws2" && "$ws3" == "node" ]]; then t_ok; else t_fail "ws1=$ws1 ws2=$ws2 ws3=$ws3"; fi
+rm -f "$WORK/fakebin/node" "$WORK/fakebin/websocat"
+cat > "$WORK/fakebin/python3" <<'EOF'
+#!/bin/bash
+exit 0
+EOF
+chmod 755 "$WORK/fakebin/python3"
+ws4="$(PATH="$WORK/fakebin" vl_ws_transport 2>/dev/null || true)"
+if [[ "$ws1" == "websocat" && "$ws2" == "websocat" && "$ws3" == "node" && "$ws4" == "python" ]]; then
+  t_ok
+else
+  t_fail "websocat_only=$ws1 node21=$ws2 node22=$ws3 python_only=$ws4"
+fi
+
+t_begin "websocat argv carries --basic-auth as PLAIN user:token (never the base64 blob, never WEBSOCAT_BASIC_AUTH)"
+VL_BRIDGE_TOKEN="unit-token-abc"
+VL_BRIDGE_BASIC="$(printf 'voidlink:%s' "$VL_BRIDGE_TOKEN" | vl_base64_encode)"
+VL_BRIDGE_AUTH_PLAIN="voidlink:$VL_BRIDGE_TOKEN"
+VL_WS_WEBSOCAT_PING=0
+argv_out="$(VOIDLINK_TEST_WS_TRANSPORT=websocat vl_ws_client_argv 'wss://example.invalid/ws/pty' | tr '\0' '\n')"
+basic_val="$(grep -A1 -x -- '--basic-auth' <<< "$argv_out" | tail -1)"
+if [[ "$argv_out" == *"--basic-auth"* ]] \
+   && [[ "$basic_val" == "voidlink:unit-token-abc" ]] \
+   && [[ "$argv_out" != *"$VL_BRIDGE_BASIC"* ]] \
+   && [[ "$argv_out" != *"WEBSOCAT_BASIC_AUTH"* ]]; then
+  t_ok
+else
+  t_fail "argv=$(printf '%q ' $argv_out)"
+fi
+
+t_begin "python3 transport argv runs the bundled stdlib client"
+VL_WS_WEBSOCAT_PING=0
+py_argv="$(VOIDLINK_TEST_WS_TRANSPORT=python vl_ws_client_argv 'wss://example.invalid/ws/pty' | tr '\0' '\n')"
+if [[ "$py_argv" == python3$'\n'*"ws_client.py"$'\n'"wss://example.invalid/ws/pty" ]]; then t_ok; else t_fail "argv=$py_argv"; fi
+
+t_begin "ws_client.py is stdlib-only (no third-party imports) and compiles"
+if python3 -m py_compile "$REPO_ROOT/lib/ws_client.py" 2>/dev/null \
+   && ! grep -Eq '^\s*(import|from)\s+(websocket|websockets|requests|aiohttp)' "$REPO_ROOT/lib/ws_client.py"; then
+  t_ok
+else
+  t_fail "py_compile or dependency scan failed"
+fi
+
+t_begin "vl_ws_failure_hint names a rejected bridge token instead of echoing a raw client error"
+vl_bridge_probe() { VL_LAST_HTTP_KIND="http_401"; VL_LAST_HTTP_ERROR="HTTP 401 Unauthorized"; return 1; }
+VL_WS_KIND="websocat"
+hint_bad="$(vl_ws_failure_hint 1)"
+vl_bridge_probe() { return 0; }
+hint_ok="$(vl_ws_failure_hint 1)"
+if [[ "$hint_bad" == *"401"* && "$hint_bad" == *"token rejected"* ]] \
+   && [[ "$hint_ok" == *"reachable over HTTPS"* && "$hint_ok" == *"websocat"* ]]; then
+  t_ok
+else
+  t_fail "bad='$hint_bad' ok='$hint_ok'"
+fi
+unset -f vl_bridge_probe
 
 t_begin "vl_cloud_ensure_running allow_replacement=0 refuses to replace a MISSING saved sandbox"
 VL_API_GEN="v1"
