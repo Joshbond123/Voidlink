@@ -21,15 +21,33 @@ vl_cloud_parse_urls() {
   VL_RUNTIME_URL="$(jq -r '[.[]? | select(.name == "AGENT_SERVER") | .url][0] // ""' <<< "$urls_json" | sed 's:/*$::')"
   VL_WORKER_URL=""
   VL_WORKER_PORT=""
-  local line name url port
+
+  # WORKER_<n> is a URL label; use exposed_urls.port for the in-sandbox bind port.
+  # Some OpenHands runtimes label the URL WORKER_1 while exposing a different
+  # non-privileged listen port. Parsing the label as the port makes vl_agent
+  # attempt to bind TCP/1 and prevents the worker HTTPS probe from succeeding.
+  local name url port p suffix fallback
+  fallback="$preferred_port"
+  if [[ ! "$fallback" =~ ^[0-9]{1,5}$ ]] || (( 10#$fallback < 1024 || 10#$fallback > 65535 )); then
+    fallback="$VL_AGENT_PORT_DEFAULT"
+  fi
+
   while IFS=$'\t' read -r name url port; do
     [[ -n "$name" && -n "$url" ]] || continue
-    local p="${name#WORKER_}"
-    [[ -n "$p" && "$p" != "$name" ]] || p="$port"
+    p="$port"
+    if [[ ! "$p" =~ ^[0-9]{1,5}$ ]] || (( 10#$p < 1024 || 10#$p > 65535 )); then
+      suffix="${name#WORKER_}"
+      if [[ "$suffix" =~ ^[0-9]{1,5}$ ]] && (( 10#$suffix >= 1024 && 10#$suffix <= 65535 )); then
+        p="$suffix"
+      else
+        # Never bind a privileged/invalid port based only on the URL label.
+        p="$fallback"
+      fi
+    fi
     if [[ -z "$VL_WORKER_URL" ]] || { [[ -n "$preferred_port" ]] && [[ "$p" == "$preferred_port" ]]; }; then
       VL_WORKER_URL="${url%/}"
       VL_WORKER_PORT="$p"
-      [[ -z "$preferred_port" || "$p" == "$preferred_port" ]] && break
+      [[ -n "$preferred_port" && "$p" == "$preferred_port" ]] && break
     fi
   done < <(jq -r '.[]? | select(.name | startswith("WORKER_")) | [.name, .url, (.port // "") | tostring] | @tsv' <<< "$urls_json" 2>/dev/null)
 }

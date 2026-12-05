@@ -114,6 +114,38 @@ for k in 0 13 99; do
 done
 if (( bad == 0 )); then t_ok; else t_fail "non-64 rc"; fi
 
+echo "== Unit 2b: OpenHands worker port discovery =="
+
+t_begin "worker URL label WORKER_1 uses explicit non-privileged exposed_urls.port"
+VL_RUNTIME_URL="" VL_WORKER_URL="" VL_WORKER_PORT=""
+worker_urls='[{"name":"AGENT_SERVER","url":"https://agent.example","port":8000},{"name":"WORKER_1","url":"https://worker.example","port":18773}]'
+vl_cloud_parse_urls "$worker_urls" "18773"
+if [[ "$VL_WORKER_URL" == "https://worker.example" && "$VL_WORKER_PORT" == "18773" ]]; then
+  t_ok
+else
+  t_fail "url=$VL_WORKER_URL port=$VL_WORKER_PORT"
+fi
+
+t_begin "worker label WORKER_1 without a valid port never selects privileged TCP/1"
+VL_RUNTIME_URL="" VL_WORKER_URL="" VL_WORKER_PORT=""
+worker_urls='[{"name":"WORKER_1","url":"https://worker.example","port":1}]'
+vl_cloud_parse_urls "$worker_urls" "18773"
+if [[ "$VL_WORKER_URL" == "https://worker.example" && "$VL_WORKER_PORT" == "18773" ]]; then
+  t_ok
+else
+  t_fail "url=$VL_WORKER_URL port=$VL_WORKER_PORT"
+fi
+
+t_begin "preferred worker port is selected from multiple exposed workers"
+VL_RUNTIME_URL="" VL_WORKER_URL="" VL_WORKER_PORT=""
+worker_urls='[{"name":"WORKER_19001","url":"https://worker-a.example","port":19001},{"name":"WORKER_18773","url":"https://worker-b.example","port":18773}]'
+vl_cloud_parse_urls "$worker_urls" "18773"
+if [[ "$VL_WORKER_URL" == "https://worker-b.example" && "$VL_WORKER_PORT" == "18773" ]]; then
+  t_ok
+else
+  t_fail "url=$VL_WORKER_URL port=$VL_WORKER_PORT"
+fi
+
 echo "== Unit 2: redaction, key sanitization, URL allowlist & numeric helpers =="
 
 t_begin "vl_redact strips OpenHands key, session key, bridge token, vault & AWS secrets"
