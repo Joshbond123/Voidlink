@@ -39,6 +39,8 @@ fi
 source "$VOIDLINK_LIB_DIR/core.sh"
 # shellcheck source=lib/ui.sh
 source "$VOIDLINK_LIB_DIR/ui.sh"
+# shellcheck source=lib/wallpaper.sh
+source "$VOIDLINK_LIB_DIR/wallpaper.sh"
 # shellcheck source=lib/persist.sh
 source "$VOIDLINK_LIB_DIR/persist.sh"
 # shellcheck source=lib/http.sh
@@ -82,6 +84,8 @@ USAGE
   voidlink restore [snapshot]       Restore off-sandbox snapshot into current sandbox
   voidlink replace [--yes]          Provision fresh sandbox & restore latest snapshot
   voidlink kali                     Install/enter Kali Linux rootfs inside the sandbox
+  voidlink wallpaper [status]       Install/apply the VOIDLINK wallpaper (Termux:API)
+  voidlink appearance               Wallpaper, boot persistence & terminal palette hub
   voidlink vault | lifecycle | ops | doctor | auth
                                     Open focused TUI hub / live diagnostics
   voidlink --status [--json] [--live]
@@ -269,7 +273,7 @@ vl_main() {
         if [[ "$action" == "dashboard" ]]; then
           case "$arg" in
             dashboard|ui) action="dashboard" ;;
-            connect|terminal|shell|ssh|exec|run|sftp|push|pull|pause|resume|backup|restore|replace|rotate|kali|vault|lifecycle|ops|doctor|auth|logout|status|self-check)
+            connect|terminal|shell|ssh|exec|run|sftp|push|pull|pause|resume|backup|restore|replace|rotate|kali|vault|lifecycle|ops|doctor|auth|logout|status|self-check|wallpaper|appearance)
               action="$arg"
               [[ "$action" == "shell" || "$action" == "ssh" ]] && action="terminal"
               [[ "$action" == "run" ]] && action="exec"
@@ -338,6 +342,19 @@ vl_main() {
       vl_auth_purge_local
       rm -f "$VAULT_CRED_FILE" 2>/dev/null || true
       printf 'Local OpenHands credentials and controller state removed. Remote computer untouched.\n'
+      return 0
+      ;;
+    wallpaper)
+      if [[ "${positional[0]:-}" == "status" ]]; then
+        vl_wallpaper_status
+        return 0
+      fi
+      vl_wallpaper_install
+      return $?
+      ;;
+    appearance)
+      vl_ui_init
+      vl_menu_appearance
       return 0
       ;;
     dashboard)

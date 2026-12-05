@@ -8,6 +8,8 @@
 #   B. Legacy v0 Cloud fallback (auth -> connect -> exec -> pause -> resume, 0 LLM tokens).
 #   C. Real background watchdog loop: busy guard blocks auto-pause; true idle auto-pauses cleanly.
 set -uo pipefail
+# The caller's real key must never leak into mock runs: env keys win over saved ones.
+unset OPENHANDS_API_KEY VOIDLINK_OH_KEY
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/voidlink-cloud-local.XXXXXXXX")"
@@ -285,7 +287,7 @@ if vl_connect_computer 1 0 1 >/dev/null 2>&1; then
     t_fail "final=$final_st reason=$p_reason conn=$p_conn"
   fi
 else
-  t_fail "watchdog scenario connect failed"
+  t_fail "watchdog scenario connect failed: ${VL_LAST_CONNECT_ERROR:-no error captured} (http=${VL_LAST_HTTP_KIND:-?})"
 fi
 
 # ===========================================================================

@@ -168,7 +168,38 @@ vl_bridge_req() {
   [[ -n "${VL_WORKER_URL:-}" && -n "${VL_BRIDGE_BASIC:-}" ]] || {
     VL_LAST_HTTP_KIND="no_bridge"; VL_LAST_HTTP_ERROR="Sandbox bridge not initialized"; return 96
   }
-  vl_http_request bridge "$method" "${VL_WORKER_URL%/}${path}" "$body" "$timeout" 0 && cat "$VL_HTTP_BODY_FILE"
+  local t0 t1 rc=0
+  t0="$(date +%s%3N 2>/dev/null || printf '0')"
+  vl_http_request bridge "$method" "${VL_WORKER_URL%/}${path}" "$body" "$timeout" 0 || rc=$?
+  t1="$(date +%s%3N 2>/dev/null || printf '0')"
+  if [[ "$t0" =~ ^[0-9]+$ && "$t1" =~ ^[0-9]+$ ]] && (( t1 >= t0 )); then
+    VL_LAST_HTTP_MS=$(( t1 - t0 ))
+  else
+    VL_LAST_HTTP_MS=0
+  fi
+  (( rc == 0 )) && cat "$VL_HTTP_BODY_FILE"
+  return "$rc"
+}
+
+# Real PTY round-trip: open a throwaway session, run a command through it, read the
+# result back over /file. Proves PTY init + command execution without needing a TTY.
+vl_pty_selftest() {
+  local id="diag-$$" marker resp b64 i out=""
+  marker="/tmp/.voidlink-pty-$id"
+  resp="$(vl_bridge_req POST /pty/open "$(jq -nc --arg id "$id" \
+    '{id:$id, user:"auto", cols:80, rows:24}')" 20)" || return 1
+  [[ "$(jq -r '.id // ""' <<< "$resp")" == "$id" ]] || return 1
+  b64="$(printf 'printf PTY_OK > %s\nexit\n' "$marker" | vl_base64_encode)"
+  vl_bridge_req POST /pty/write "$(jq -nc --arg id "$id" --arg d "$b64" '{id:$id, data:$d}')" 10 >/dev/null 2>&1 || return 1
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    out="$(vl_bridge_req GET "/file?path=$(vl_urlencode "$marker")" "" 10 2>/dev/null || true)"
+    if [[ "$out" == *PTY_OK* ]]; then
+      vl_bridge_req POST /exec '{"command":"rm -f '"$marker"'","root":false}' 10 >/dev/null 2>&1 || true
+      return 0
+    fi
+    sleep 0.3
+  done
+  return 1
 }
 
 vl_bridge_download() {
@@ -496,7 +527,8 @@ vl_bridge_bootstrap() {
 
 # Fetch real telemetry from vl_agent; ONLY success sets VL_AGENT_READY=1.
 vl_bridge_probe() {
-  local telem
+  local telem t0 t1
+  t0="$(date +%s%3N 2>/dev/null || printf '0')"
   telem="$(vl_bridge_req GET /telemetry "" 12)" || {
     vl_http_load_last_status
     VL_AGENT_READY=0
@@ -510,6 +542,13 @@ vl_bridge_probe() {
   fi
   VL_AGENT_READY=1
   VL_ROOT_MODE="$(jq -r '.root_mode // "unknown"' <<< "$telem")"
+  VL_BRIDGE_OK_EPOCH="$(vl_now)"
+  t1="$(date +%s%3N 2>/dev/null || printf '0')"
+  if [[ "$t0" =~ ^[0-9]+$ && "$t1" =~ ^[0-9]+$ ]] && (( t1 >= t0 )); then
+    VL_BRIDGE_LATENCY_MS=$(( t1 - t0 ))
+  else
+    VL_BRIDGE_LATENCY_MS=0
+  fi
   vl_telem_save "$telem" "${VL_KEY_ID:-}" "${VL_SANDBOX_ID:-}" || true
   return 0
 }

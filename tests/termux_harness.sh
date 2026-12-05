@@ -74,6 +74,7 @@ cp "$REPO_ROOT/install.sh" "$REPO_ROOT/uninstall.sh" "$REPO_ROOT/VERSION" "$WORK
 [[ ! -f "$REPO_ROOT/README.md" ]] || cp "$REPO_ROOT/README.md" "$WORK/shared/VOIDLINK/"
 [[ ! -f "$REPO_ROOT/TEST_REPORT.md" ]] || cp "$REPO_ROOT/TEST_REPORT.md" "$WORK/shared/VOIDLINK/"
 cp -r "$REPO_ROOT/bin" "$REPO_ROOT/lib" "$REPO_ROOT/sandbox" "$WORK/shared/VOIDLINK/"
+[[ ! -d "$REPO_ROOT/assets" ]] || cp -r "$REPO_ROOT/assets" "$WORK/shared/VOIDLINK/"
 find "$WORK/shared/VOIDLINK" -type f \( -name '*.sh' -o -name 'voidlink' -o -name 'vl_agent' -o -name 'ws_client.js' \) \
   -exec sed -i 's/\r*$/\r/' {} +
 find "$WORK/shared/VOIDLINK" -type f -exec chmod 644 {} +

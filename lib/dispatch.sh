@@ -120,6 +120,7 @@ vl_normalize_command() {
     reconnect|repair)          VL_NORM_CMD="9" ;;
     diag|doctor|check)         VL_NORM_CMD="10" ;;
     auth|key|settings|security) VL_NORM_CMD="11" ;;
+    wallpaper|wall|appearance|theme|w) VL_NORM_CMD="appearance" ;;
     disconnect|logout)         VL_NORM_CMD="logout" ;;
     exit|quit|q)               VL_NORM_CMD="12" ;;
     r|refresh)                 VL_NORM_CMD="refresh" ;;
@@ -149,6 +150,10 @@ vl_dispatch() {
       ;;
     logout)
       vl_auth_logout || true
+      return 0
+      ;;
+    appearance)
+      vl_menu_appearance
       return 0
       ;;
   esac
@@ -215,6 +220,7 @@ vl_dashboard_refresh_live() {
       vl_state_merge '{"connection_status":"RECONNECTING"}' >/dev/null 2>&1 || true
     fi
   fi
+  vl_terms_refresh 0
   # Throttled self-heal after a transient Worker/bridge blip: never auto-creates or auto-resumes VMs,
   # and never runs while an interactive child, remote op, or vault job owns the terminal/link.
   if [[ "${VL_LINK_ESTABLISHED:-0}" == "1" && "${VL_SANDBOX_STATUS:-}" == "RUNNING" ]] \
@@ -297,8 +303,42 @@ vl_telemetry_age_tag() {
   fi
 }
 
-vl_render_header_panel() {
-  local auth_badge fp conn conn_col tr recon key_hint
+# Cached /pty/list rows so the dashboard never blocks on a network call per frame.
+vl_terms_refresh() {
+  local force="${1:-0}" now lst
+  if [[ "${VL_AGENT_READY:-0}" != "1" ]]; then
+    VL_TERM_SESSIONS=""; VL_TERM_CACHE_TS=0; VL_TERM_CACHE_NOTE="bridge offline"
+    return 0
+  fi
+  now="$(vl_now)"
+  if (( ! force )) && (( VL_TERM_CACHE_TS > 0 )) && (( now - VL_TERM_CACHE_TS < 10 )); then
+    return 0
+  fi
+  lst="$(vl_bridge_req POST /pty/list '{}' 6 2>/dev/null || true)"
+  VL_TERM_CACHE_TS="$now"
+  if ! jq -e '.sessions | type == "array"' <<< "$lst" >/dev/null 2>&1; then
+    VL_TERM_SESSIONS=""; VL_TERM_CACHE_NOTE="list unavailable"
+    return 0
+  fi
+  VL_TERM_SESSIONS="$(jq -r '.sessions[] | [.id, (.pid|tostring), (.clients|tostring),
+    ((.exit_code // "")|tostring), (.detached_s|tostring), (.actual_user // "")] | @tsv' <<< "$lst")"
+  VL_TERM_CACHE_NOTE=""
+}
+
+vl_bridge_badge() {
+  if [[ "${VL_AGENT_READY:-0}" == "1" ]]; then
+    printf '%b%s HEALTHY%b' "$C_OK" "$G_DOT_ON" "$C_PANEL"
+  elif [[ -n "${VL_WORKER_URL:-}" ]]; then
+    printf '%b%s UNREACHABLE%b' "$C_CRIMSON" "$G_DOT_OFF" "$C_PANEL"
+  else
+    printf '%b%s NOT STARTED%b' "$C_MUTED" "$G_DOT_OFF" "$C_PANEL"
+  fi
+}
+
+# Dedicated OpenHands connection section: endpoint, auth, sandbox, worker ingress,
+# bridge health and transport in one place, with the last failure surfaced verbatim.
+vl_render_connection_panel() {
+  local auth_badge fp key_hint conn conn_col tr recon sbx_st ep worker_disp bridge_disp
   case "$VL_AUTH_STATUS" in
     verified) auth_badge="${C_OK}${G_DOT_ON} VERIFIED${C_PANEL}" ;;
     offline)  auth_badge="${C_WARN}${G_DOT_OFF} OFFLINE${C_PANEL}" ;;
@@ -311,12 +351,67 @@ vl_render_header_panel() {
   conn_col="$(vl_conn_color "$conn")"
   tr="$(vl_state_get transport none)"
   recon="$(vl_state_get reconnect_count 0)"
+  sbx_st="${VL_SANDBOX_STATUS:-NONE}"
+  [[ "$conn" == "PAUSED" ]] && sbx_st="PAUSED"
+  ep="${VOIDLINK_API_BASE:-unset}"
+  ep="${ep#https://}"; ep="${ep#http://}"
+  worker_disp="none"
+  if [[ -n "${VL_WORKER_URL:-}" ]]; then
+    worker_disp="${VL_WORKER_NAME:-WORKER} · ${VL_WORKER_URL#https://}${VL_WORKER_PORT:+ :$VL_WORKER_PORT}"
+  fi
+  bridge_disp="$(vl_bridge_badge)"
+  if [[ "${VL_AGENT_READY:-0}" == "1" ]]; then
+    bridge_disp+=" ${C_MUTED}${VL_BRIDGE_LATENCY_MS:-0}ms · agent $(vl_telem_get agent_version '?')${C_PANEL}"
+  fi
 
-  vl_panel_begin "UPLINK STATUS" "OPENHANDS"
+  vl_panel_begin "OPENHANDS CONNECTION" "v${VOIDLINK_VERSION}"
+  vl_kv "ENDPOINT" "${C_TEXT}$(vl_truncate "$ep" $(( VL_W - 18 )))${C_PANEL}"
   vl_kv "AUTH" "${auth_badge}  ${C_ICE}${fp}${C_PANEL}"
-  vl_kv "KEY NAME" "${C_BRIGHT}$(vl_truncate "$key_hint" $(( VL_W - 18 )))${C_PANEL}"
-  vl_kv "LINK" "${conn_col}$(vl_truncate "$conn" $(( VL_W - 18 )))${C_PANEL}"
-  vl_kv "TRANSPORT" "${C_CYAN}$(vl_truncate "$tr" $(( VL_W - 18 )))${C_PANEL}  ${C_MUTED}reconn:${recon}${C_PANEL}"
+  vl_kv "KEY" "${C_BRIGHT}$(vl_truncate "$key_hint" $(( VL_W - 18 )))${C_PANEL}"
+  vl_kv "SANDBOX" "$(vl_state_badge "$sbx_st") ${C_MUTED}$(vl_truncate "${VL_SANDBOX_ID:-$(vl_state_get sandbox_id none)}" $(( VL_W - 30 )))${C_PANEL}"
+  vl_kv "WORKER" "${C_CYAN}$(vl_truncate "$worker_disp" $(( VL_W - 18 )))${C_PANEL}"
+  vl_kv "BRIDGE" "$bridge_disp"
+  vl_kv "LINK" "${conn_col}$(vl_truncate "$conn" 14)${C_PANEL} ${C_MUTED}${G_SEP} ${tr} ${G_SEP} reconn:${recon}${C_PANEL}"
+  if [[ "${VL_AGENT_READY:-0}" != "1" && -n "${VL_LAST_HTTP_ERROR:-}" ]]; then
+    vl_kv "LAST ERR" "${C_CRIMSON}$(vl_truncate "$VL_LAST_HTTP_ERROR" $(( VL_W - 18 )))${C_PANEL}"
+  else
+    vl_kv "LAST ERR" "${C_MUTED}none${C_PANEL}"
+  fi
+  vl_panel_end
+}
+
+vl_render_header_panel() { vl_render_connection_panel; }
+
+# Terminal management: detached/attached PTYs, SSH availability and file channel.
+vl_render_terminals_panel() {
+  local sid spid cli ex det usr shown=0 total=0 state extra
+  total="$(printf '%s\n' "${VL_TERM_SESSIONS:-}" | grep -c . || true)"
+  vl_panel_begin "TERMINAL MANAGEMENT" "${total} pty"
+  if [[ -n "${VL_TERM_SESSIONS:-}" ]]; then
+    while IFS=$'\t' read -r sid spid cli ex det usr; do
+      [[ -n "$sid" ]] || continue
+      (( shown >= 3 )) && break
+      (( shown++ )) || true
+      if [[ -n "$ex" ]]; then
+        state="${C_MUTED}exit ${ex}${C_PANEL}"
+      else
+        state="${C_OK}${G_DOT_ON}${C_PANEL}"
+      fi
+      vl_panel_line "${state} ${C_BRIGHT}$(vl_pad_text "$(vl_truncate "$sid" 12)" 12)${C_PANEL} ${C_MUTED}pid:${spid} cli:${cli} det:${det}s${C_PANEL}"
+    done <<< "$VL_TERM_SESSIONS"
+    if (( total > shown )); then
+      extra=$(( total - shown ))
+      vl_panel_line "${C_MUTED}+${extra} more — press [8] in the terminal menu${C_PANEL}"
+    fi
+  else
+    vl_panel_line "${C_MUTED}No PTY sessions${VL_TERM_CACHE_NOTE:+ (${VL_TERM_CACHE_NOTE})} — press [2]${C_PANEL}"
+  fi
+  if (( VL_SSH_READY )); then
+    vl_panel_line "${C_MUTED}SSH   ${C_PANEL}${C_OK}${G_DOT_ON}${C_PANEL} ${C_TEXT}port ${VL_SSH_PORT}${C_PANEL} ${C_MUTED}${VL_SSH_USER} · key-pinned${C_PANEL}"
+  else
+    vl_panel_line "${C_MUTED}SSH   ${C_PANEL}${C_WARN}${G_DOT_OFF} fallback: reattachable PTY${C_PANEL}"
+  fi
+  vl_panel_line "${C_MUTED}FILES ${C_PANEL}${C_ICE}HTTPS PUT/GET${C_PANEL} ${C_MUTED}through bridge · [2] to open${C_PANEL}"
   vl_panel_end
 }
 
@@ -426,12 +521,12 @@ vl_render_lifecycle_panel() {
 }
 
 vl_render_quick_actions() {
-  local qa=" ${C_CRIMSON}${C_BOLD}[1] CONNECT${C_PANEL}  ${C_CYAN}[2] TERMINAL${C_PANEL}  ${C_WARN}[5] PAUSE${C_PANEL}  ${C_OK}[6] VAULT${C_PANEL}  ${C_EMBER}[r] REFRESH${C_PANEL}"
+  local qa=" ${C_CRIMSON}${C_BOLD}[1] CONNECT${C_PANEL}  ${C_CYAN}[2] TERMINAL${C_PANEL}  ${C_WARN}[5] PAUSE${C_PANEL}  ${C_OK}[6] VAULT${C_PANEL}  ${C_ICE}[10] DIAG${C_PANEL}  ${C_EMBER}[r] REFRESH${C_PANEL}"
   vl_panel_line "$qa"
 }
 
 vl_render_short_screen_hud() {
-  local conn sbx_st rm cpu mem_p
+  local conn sbx_st rm cpu mem_p worker ptys
   conn="$(vl_state_get connection_status IDLE)"
   sbx_st="${VL_SANDBOX_STATUS:-NONE}"
   [[ "$conn" == "PAUSED" ]] && sbx_st="PAUSED"
@@ -439,10 +534,13 @@ vl_render_short_screen_hud() {
   [[ "${VL_AGENT_READY:-0}" == "1" ]] && rm="$(vl_telem_get root_mode '?')"
   cpu="$(vl_telem_get cpu_pct -)"
   mem_p="$(vl_telem_get mem_pct -)"
+  worker="${VL_WORKER_NAME:-none}${VL_WORKER_PORT:+:$VL_WORKER_PORT}"
+  ptys="$(printf '%s\n' "${VL_TERM_SESSIONS:-}" | grep -c . || true)"
   vl_panel_begin "VOIDLINK · OPENHANDS" "$(vl_telemetry_age_tag)"
-  vl_panel_line "$(vl_conn_color "$conn")$(vl_truncate "$conn" 16)${C_PANEL} ${G_SEP} $(vl_state_badge "$sbx_st") ${G_SEP} ${C_ICE}root:${rm}${C_PANEL}"
+  vl_panel_line "$(vl_conn_color "$conn")$(vl_truncate "$conn" 14)${C_PANEL} ${G_SEP} $(vl_state_badge "$sbx_st") ${G_SEP} ${C_ICE}root:${rm}${C_PANEL}"
+  vl_panel_line "${C_MUTED}worker:${worker} · $(vl_bridge_badge) ${C_MUTED}pty:${ptys}${C_PANEL}"
   vl_panel_line "${C_MUTED}CPU ${cpu}% · MEM ${mem_p}% · IDLE $(vl_telem_get idle_s 0)s · VAULT ${VL_VAULT_MODE:-none}${C_PANEL}"
-  vl_panel_line "${C_CRIMSON}[1]${C_PANEL}Connect ${C_CRIMSON}[2]${C_PANEL}Term ${C_CRIMSON}[5]${C_PANEL}Pause ${C_CRIMSON}[6]${C_PANEL}Vault ${C_CRIMSON}[7]${C_PANEL}Ops ${C_CRIMSON}[?]${C_PANEL}Help"
+  vl_panel_line "${C_CRIMSON}[1]${C_PANEL}Connect ${C_CRIMSON}[2]${C_PANEL}Term ${C_CRIMSON}[10]${C_PANEL}Diag ${C_CRIMSON}[6]${C_PANEL}Vault ${C_CRIMSON}[?]${C_PANEL}Help"
   vl_panel_end
 }
 
@@ -523,26 +621,33 @@ vl_render_dashboard() {
     local avail=$(( VL_W > 96 ? 97 : VL_COLS )) lw rw
     lw=$(( (avail - 3) / 2 ))
     rw=$(( avail - 3 - lw ))
-    vl_render_side_by_side "$lw" "$rw" 1 vl_render_header_panel vl_render_metrics_panel
-    if (( VL_LINES >= 32 )); then
+    vl_render_side_by_side "$lw" "$rw" 1 vl_render_connection_panel vl_render_metrics_panel
+    if (( VL_LINES >= 34 )); then
       printf '\n'
-      vl_render_side_by_side "$lw" "$rw" 1 vl_render_identity_panel vl_render_persistence_panel
+      vl_render_side_by_side "$lw" "$rw" 1 vl_render_terminals_panel vl_render_identity_panel
     fi
-    if (( VL_LINES >= 37 )); then
-      vl_render_lifecycle_panel
+    if (( VL_LINES >= 44 )); then
+      printf '\n'
+      vl_render_side_by_side "$lw" "$rw" 1 vl_render_persistence_panel vl_render_lifecycle_panel
     fi
   else
-    vl_render_header_panel
+    vl_render_connection_panel
     printf '\n'
     vl_render_metrics_panel
-    if (( VL_LINES >= 36 )); then
+    if (( VL_LINES >= 34 )); then
       printf '\n'
-      vl_render_persistence_panel
+      vl_render_terminals_panel
+    fi
+    if (( VL_LINES >= 42 )); then
+      printf '\n'
+      vl_render_identity_panel
+    fi
+    if (( VL_LINES >= 50 )); then
       printf '\n'
       vl_render_lifecycle_panel
     fi
   fi
-  if (( VL_LINES >= 19 && VL_LINES < 37 )); then printf '\n'; fi
+    if (( VL_LINES >= 19 && VL_LINES < 37 )); then printf '\n'; fi
 
   if (( VL_LINES >= 25 )); then
     if (( use_grid )); then
@@ -905,7 +1010,7 @@ vl_menu_diagnostics() {
   printf '\n'
   vl_panel_begin "LIVE END-TO-END DIAGNOSTICS" "REAL PROBES"
   vl_spinner_start "Running live diagnostics"
-  local key_ok="NO" cloud_ok="NO" rt_ok="NO" br_ok="NO" ssh_ok="NO" cmd_ok="NO" plat_idle="?"
+  local key_ok="NO" cloud_ok="NO" rt_ok="NO" br_ok="NO" ssh_ok="NO" cmd_ok="NO" pty_ok="SKIP" plat_idle="?"
   if vl_auth_validate "${VL_OH_KEY:-}" keep >/dev/null 2>&1; then key_ok="PASS (${VL_KEY_SCOPE_NOTE})"; else key_ok="FAIL (${VL_LAST_HTTP_KIND})"; fi
   if [[ "$key_ok" == PASS* ]] && vl_cloud_inspect >/dev/null 2>&1; then cloud_ok="PASS (${VL_SANDBOX_STATUS})"; else cloud_ok="${VL_SANDBOX_STATUS:-NONE}"; fi
   if [[ -n "${VL_RUNTIME_URL:-}" ]] && vl_rt_alive; then
@@ -919,6 +1024,7 @@ vl_menu_diagnostics() {
     local out
     out="$(vl_remote_exec 'printf DIAG_OK' 0 10 2>/dev/null || true)"
     [[ "$out" == *DIAG_OK* ]] && cmd_ok="PASS (exit=0)"
+    if vl_pty_selftest; then pty_ok="PASS (open→write→read)"; else pty_ok="FAIL (${VL_LAST_HTTP_ERROR:-no pty response})"; fi
     if (( VL_SSH_READY )); then
       out="$(vl_ssh_exec "${VL_SSH_USER}" 'printf SSH_DIAG_OK' 15 2>/dev/null || true)"
       [[ "$out" == SSH_DIAG_OK* ]] && ssh_ok="PASS (pinned ${VL_SSH_FINGERPRINT:0:19}…)" || ssh_ok="FAIL (re-run [9])"
@@ -939,7 +1045,9 @@ vl_menu_diagnostics() {
   vl_kv "API KEY" "$key_ok"
   vl_kv "CLOUD VM" "$cloud_ok"
   vl_kv "AGENT-SRV" "$rt_ok"
+  vl_kv "WORKER" "${VL_WORKER_NAME:-none} ${C_MUTED}${VL_WORKER_URL#https://}${C_PANEL} ${C_ICE}port ${VL_WORKER_PORT:-?}${C_PANEL}"
   vl_kv "BRIDGE" "$br_ok"
+  vl_kv "PTY PROBE" "$(vl_truncate "$pty_ok" $(( VL_W - 18 )))"
   vl_kv "EXEC PROBE" "$cmd_ok"
   vl_kv "SSH PROBE" "$(vl_truncate "$ssh_ok" $(( VL_W - 18 )))"
   vl_panel_end

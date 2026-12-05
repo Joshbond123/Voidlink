@@ -150,11 +150,16 @@ BACKUP_DIR="${APP_DIR}.old.$$"
 
 printf '  [3/6] Staging application into %s\n' "$APP_DIR"
 rm -rf -- "$STAGE_DIR"
-( umask 077; mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/lib" "$STAGE_DIR/sandbox" "$BIN_DIR" )
+( umask 077; mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/lib" "$STAGE_DIR/sandbox" "$STAGE_DIR/assets" "$BIN_DIR" )
 cp "$SOURCE_DIR/bin/voidlink" "$STAGE_DIR/bin/voidlink"
 cp "$SOURCE_DIR"/lib/*.sh "$STAGE_DIR/lib/"
 cp "$SOURCE_DIR/lib/ws_client.js" "$STAGE_DIR/lib/ws_client.js"
 cp "$SOURCE_DIR/sandbox/vl_agent" "$STAGE_DIR/sandbox/vl_agent"
+if [[ -f "$SOURCE_DIR/assets/voidlink-wallpaper.png" ]]; then
+  cp "$SOURCE_DIR/assets/voidlink-wallpaper.png" "$STAGE_DIR/assets/voidlink-wallpaper.png"
+else
+  printf '  [WARN] assets/voidlink-wallpaper.png missing; wallpaper install will be unavailable.\n'
+fi
 for extra in uninstall.sh README.md TEST_REPORT.md VERSION; do
   [[ ! -f "$SOURCE_DIR/$extra" ]] || cp "$SOURCE_DIR/$extra" "$STAGE_DIR/$extra"
 done
@@ -186,6 +191,8 @@ chmod 700 "$STAGE_DIR" "$STAGE_DIR/bin" "$STAGE_DIR/lib" "$STAGE_DIR/sandbox"
 find "$STAGE_DIR" -type f -exec chmod 600 {} +
 chmod 700 "$STAGE_DIR/bin/voidlink" "$STAGE_DIR/sandbox/vl_agent"
 [[ ! -f "$STAGE_DIR/uninstall.sh" ]] || chmod 700 "$STAGE_DIR/uninstall.sh"
+# The wallpaper must stay world-readable for the Termux:API helper process.
+[[ ! -f "$STAGE_DIR/assets/voidlink-wallpaper.png" ]] || chmod 644 "$STAGE_DIR/assets/voidlink-wallpaper.png"
 
 rm -rf -- "$BACKUP_DIR"
 if [[ -e "$APP_DIR" ]]; then
@@ -224,6 +231,21 @@ for legacy in \
   "${VOIDLINK_STATE_DIR:-$HOME/.local/state/voidlink}/cache/codespaces.json"; do
   [[ ! -f "$legacy" ]] || rm -f -- "$legacy"
 done
+
+# Install the wallpaper when the Termux:API bridge is present. Never fail the whole
+# install over it, but always report the real reason instead of silently skipping.
+if (( IS_TERMUX )); then
+  if command -v termux-wallpaper >/dev/null 2>&1; then
+    if VOIDLINK_APP_DIR="$APP_DIR" "$BIN_DIR/voidlink" wallpaper >/dev/null 2>&1; then
+      printf '  Wallpaper         : applied (Termux:API) + Termux:Boot hook\n'
+    else
+      printf '  [WARN] Wallpaper could not be applied. Run: voidlink wallpaper\n'
+    fi
+  else
+    printf '  Wallpaper         : skipped — install Termux:API (pkg install termux-api + Termux:API app),\n'
+    printf '                      then run: voidlink wallpaper\n'
+  fi
+fi
 
 # Verify installation before declaring success.
 VOIDLINK_ALLOW_NON_TERMUX=1 "$BIN_DIR/voidlink" --self-check >/dev/null

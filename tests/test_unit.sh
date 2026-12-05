@@ -280,7 +280,7 @@ card_ok=1
 for cols in 44 60 80 120; do
   w=$(( cols - 1 ))   # 1-col left margin + box width VL_W == terminal columns
   VL_W="$w"
-  for fn in vl_render_header_panel vl_render_metrics_panel vl_render_identity_panel vl_render_persistence_panel vl_render_lifecycle_panel vl_render_menu_grid; do
+  for fn in vl_render_connection_panel vl_render_header_panel vl_render_metrics_panel vl_render_terminals_panel vl_render_identity_panel vl_render_persistence_panel vl_render_lifecycle_panel vl_render_short_screen_hud vl_render_menu_grid; do
     cap="$(vl_capture_at_width "$w" "$fn")"
     while IFS= read -r ln; do
       vl_len="$(vl_visible_len "$ln")"
