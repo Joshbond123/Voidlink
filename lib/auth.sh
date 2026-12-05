@@ -1,625 +1,516 @@
 # shellcheck shell=bash
 # Sourced library module: cross-module globals are consumed by bin/voidlink and sibling libs.
 # shellcheck disable=SC2034
-# VOIDLINK — GitHub PAT authentication, permission verification & secure storage.
+# VOIDLINK v3 — OpenHands API key authentication, secure storage & account settings.
 [[ -n "${_VOIDLINK_AUTH_LOADED:-}" ]] && return 0
 _VOIDLINK_AUTH_LOADED=1
 
-VL_AUTH_STATUS="none"       # none | verified | limited | offline | invalid
-VL_USER_LOGIN=""
-VL_USER_ID=""
-VL_USER_NAME=""
-VL_TOKEN_TYPE="none"
-VL_TOKEN_EXPIRES=""
-VL_TOKEN_SCOPES=""
-VL_CS_ACCESS="unknown"      # yes | no | unknown
+VL_AUTH_STATUS="none"        # none | verified | offline
+VL_KEY_ID=""
+VL_KEY_NAME=""
+VL_KEY_USER_ID=""
+VL_KEY_ORG_ID=""
+VL_KEY_AUTH_TYPE=""
+VL_KEY_SCOPE_NOTE=""
 VL_VALIDATED_AT=""
 VL_AUTH_NOTICE=""
 VL_AUTH_WARNING=""
 
-vl_sanitize_token() {
-  local raw="${1-}"
-  raw="${raw//$'\r'/}"
-  raw="${raw//$'\n'/}"
-  raw="${raw//[$' \t']/}"
-  # Strip surrounding quotes occasionally introduced by copy/paste.
-  if [[ "$raw" == \"*\" && ${#raw} -ge 2 ]]; then raw="${raw:1:-1}"; fi
-  if [[ "$raw" == \'*\' && ${#raw} -ge 2 ]]; then raw="${raw:1:-1}"; fi
-  if [[ ! "$raw" =~ ^[A-Za-z0-9_]{20,255}$ ]]; then
+# Trim whitespace/CRLF/quotes pasted from password managers or terminals.
+vl_sanitize_key() {
+  local k="${1-}"
+  k="${k//$'\r'/}"
+  k="${k//$'\n'/}"
+  k="${k#"${k%%[![:space:]]*}"}"
+  k="${k%"${k##*[![:space:]]}"}"
+  if [[ ${#k} -ge 2 ]]; then
+    if [[ "${k:0:1}" == '"' && "${k: -1}" == '"' ]]; then k="${k:1:${#k}-2}"; fi
+    if [[ "${k:0:1}" == "'" && "${k: -1}" == "'" ]]; then k="${k:1:${#k}-2}"; fi
+  fi
+  # Allow OpenHands sk-oh-* keys and self-hosted opaque tokens (no internal whitespace).
+  if [[ -z "$k" || ${#k} -lt 12 || ${#k} -gt 512 || "$k" =~ [[:space:]] ]]; then
     return 1
   fi
-  printf '%s' "$raw"
+  case "$k" in *[\"\'\\]*) return 1 ;; esac
+  printf '%s' "$k"
 }
 
-vl_auth_detect_type() {
-  case "${1-}" in
-    github_pat_*) printf 'fine-grained' ;;
-    ghp_*)        printf 'classic' ;;
-    gho_*|ghu_*)  printf 'oauth' ;;
-    *)            printf 'custom' ;;
-  esac
-}
-
-vl_parse_epoch() {
-  local ts="${1-}" ep=""
-  [[ -n "$ts" ]] || return 1
-  ep="$(date -u -d "$ts" +%s 2>/dev/null)" && vl_is_uint "$ep" && { printf '%s' "$ep"; return 0; }
-  ep="$(date -u -j -f '%Y-%m-%d %H:%M:%S %Z' "$ts" +%s 2>/dev/null)" && vl_is_uint "$ep" && { printf '%s' "$ep"; return 0; }
-  ep="$(date -u -j -f '%Y-%m-%dT%H:%M:%SZ' "$ts" +%s 2>/dev/null)" && vl_is_uint "$ep" && { printf '%s' "$ep"; return 0; }
-  return 1
-}
-
-vl_auth_update_expiry_warning() {
-  VL_AUTH_WARNING=""
-  [[ -n "$VL_TOKEN_EXPIRES" ]] || return 0
-  local ep now diff hrs mins
-  ep="$(vl_parse_epoch "$VL_TOKEN_EXPIRES")" || return 0
-  now="$(vl_now)"
-  diff=$(( ep - now ))
-  if (( diff <= 0 )); then
-    VL_AUTH_WARNING="Token expiration timestamp ($VL_TOKEN_EXPIRES) has passed — revalidate or replace token."
-  elif (( diff < 86400 )); then
-    hrs=$(( diff / 3600 ))
-    mins=$(( (diff % 3600) / 60 ))
-    VL_AUTH_WARNING="Token expires in ${hrs}h ${mins}m ($VL_TOKEN_EXPIRES)."
+vl_key_fingerprint() {
+  local k="$1" tail
+  tail="${k: -4}"
+  if [[ "$k" == sk-oh-* ]]; then
+    printf 'sk-oh-…%s' "$tail"
+  else
+    printf '%s…%s' "${k:0:3}" "$tail"
   fi
 }
 
-vl_auth_load_meta() {
-  [[ -s "$AUTH_FILE" ]] || return 1
-  jq -e 'type == "object"' "$AUTH_FILE" >/dev/null 2>&1 || return 1
-  VL_USER_LOGIN="$(jq -r '.login // ""' "$AUTH_FILE")"
-  VL_USER_ID="$(jq -r '.id // "" | tostring' "$AUTH_FILE")"
-  VL_USER_NAME="$(jq -r '.name // ""' "$AUTH_FILE")"
-  VL_TOKEN_TYPE="$(jq -r '.token_type // "custom"' "$AUTH_FILE")"
-  VL_TOKEN_EXPIRES="$(jq -r '.expires_at // ""' "$AUTH_FILE")"
-  VL_TOKEN_SCOPES="$(jq -r '.scopes // ""' "$AUTH_FILE")"
-  VL_CS_ACCESS="$(jq -r '.codespace_access // "unknown"' "$AUTH_FILE")"
-  VL_VALIDATED_AT="$(jq -r '.validated_at // ""' "$AUTH_FILE")"
-  if [[ "$VL_AUTH_STATUS" == "none" && -n "$VL_VALIDATED_AT" ]]; then
-    case "$VL_CS_ACCESS" in
-      yes) VL_AUTH_STATUS="verified" ;;
-      no)  VL_AUTH_STATUS="limited" ;;
-    esac
+vl_key_hash_id() {
+  if vl_have sha256sum; then
+    printf '%s' "$1" | sha256sum | cut -c1-16
+  else
+    printf '%s' "$1" | cksum | awk '{print $1}'
   fi
-  vl_auth_update_expiry_warning
+}
+
+# Validate an OpenHands key against the real Cloud API.
+# Tries v1 GET /api/keys/current first; legacy unbound keys return 400 there, in which
+# case we fall back to GET /api/organizations, then GET /api/user/info, then GET /api/v1/settings.
+vl_auth_validate() {
+  local candidate="$1" save_prev="${2:-}" body="" rc=0 code="" kind=""
+  candidate="$(vl_sanitize_key "$candidate")" || {
+    VL_AUTH_STATUS="none"
+    VL_LAST_HTTP_KIND="bad_format"
+    VL_LAST_HTTP_ERROR="Invalid OpenHands API key format (expected sk-oh-…, 12–512 chars, no spaces)."
+    return 96
+  }
+
+  local old_key="${VL_OH_KEY:-}"
+  VL_OH_KEY="$candidate"
+  VL_ORG_ID="${VOIDLINK_ORG_ID:-}"
+
+  # Call vl_http_request DIRECTLY (never via "$(vl_cloud_get ...)" subshell) so
+  # VL_LAST_HTTP_CODE / KIND / ERROR remain visible in this shell for fallback decisions.
+  rc=0
+  vl_http_request cloud GET "$VOIDLINK_API_BASE/api/keys/current" "" 20 0 || rc=$?
+  body="$(cat "${VL_HTTP_BODY_FILE:-/dev/null}" 2>/dev/null || true)"
+  code="$VL_LAST_HTTP_CODE"
+  kind="$VL_LAST_HTTP_KIND"
+  if (( rc == 0 )) && jq -e 'type == "object"' <<< "$body" >/dev/null 2>&1; then
+    VL_API_GEN="v1"
+    VL_KEY_ID="$(jq -r '.id // .key_id // ""' <<< "$body")"
+    VL_KEY_NAME="$(jq -r '.name // ""' <<< "$body")"
+    VL_KEY_USER_ID="$(jq -r '.user_id // ""' <<< "$body")"
+    VL_KEY_ORG_ID="$(jq -r '.org_id // ""' <<< "$body")"
+    VL_KEY_AUTH_TYPE="$(jq -r '.auth_type // "api_key"' <<< "$body")"
+    VL_KEY_SCOPE_NOTE="scoped"
+  elif [[ "$kind" == "auth" ]]; then
+    if [[ -z "$save_prev" ]]; then VL_OH_KEY="$old_key"; fi
+    VL_AUTH_STATUS="none"
+    return 91
+  elif [[ "$code" == "400" || "$code" == "404" ]]; then
+    # Legacy Cloud key without org binding, or v0 Cloud deployment.
+    rc=0
+    local org_body=""
+    vl_http_request cloud GET "$VOIDLINK_API_BASE/api/organizations" "" 20 0 || rc=$?
+    org_body="$(cat "${VL_HTTP_BODY_FILE:-/dev/null}" 2>/dev/null || true)"
+    if (( rc == 0 )) && jq -e 'type == "object" or type == "array"' <<< "$org_body" >/dev/null 2>&1; then
+      VL_API_GEN="v1"
+      VL_KEY_SCOPE_NOTE="legacy (unscoped)"
+      VL_KEY_AUTH_TYPE="legacy_api_key"
+      VL_KEY_ORG_ID="$(jq -r '.current_org_id // .items[0].id // .[0].id // ""' <<< "$org_body")"
+      local me="" me_rc=0
+      if [[ -n "$VL_KEY_ORG_ID" && "$VL_KEY_ORG_ID" != "null" ]]; then
+        vl_http_request cloud GET "$VOIDLINK_API_BASE/api/organizations/$(vl_urlencode "$VL_KEY_ORG_ID")/me" "" 20 0 || me_rc=$?
+        if (( me_rc == 0 )); then
+          me="$(cat "${VL_HTTP_BODY_FILE:-/dev/null}" 2>/dev/null || true)"
+          VL_KEY_USER_ID="$(jq -r '.user_id // ""' <<< "$me" 2>/dev/null || true)"
+        fi
+      fi
+      VL_KEY_ID="$(vl_key_hash_id "$candidate")"
+      VL_KEY_NAME="legacy-key"
+      VL_LAST_HTTP_ERROR=""
+    else
+      rc=0
+      local u_body=""
+      vl_http_request cloud GET "$VOIDLINK_API_BASE/api/user/info" "" 20 0 || rc=$?
+      u_body="$(cat "${VL_HTTP_BODY_FILE:-/dev/null}" 2>/dev/null || true)"
+      if (( rc == 0 )) && jq -e 'type == "object"' <<< "$u_body" >/dev/null 2>&1; then
+        VL_API_GEN="v0"
+        VL_KEY_SCOPE_NOTE="v0 cloud"
+        VL_KEY_AUTH_TYPE="session_or_legacy"
+        VL_KEY_ID="$(jq -r '.id // .user_id // ""' <<< "$u_body")"
+        VL_KEY_USER_ID="$VL_KEY_ID"
+        VL_KEY_NAME="$(jq -r '.login // .name // .email // "openhands-user"' <<< "$u_body")"
+        [[ -n "$VL_KEY_ID" ]] || VL_KEY_ID="$(vl_key_hash_id "$candidate")"
+      elif [[ "$VL_LAST_HTTP_KIND" == "auth" ]]; then
+        if [[ -z "$save_prev" ]]; then VL_OH_KEY="$old_key"; fi
+        VL_AUTH_STATUS="none"
+        return 91
+      elif [[ "$VL_LAST_HTTP_KIND" == "not_found" ]]; then
+        # Self-hosted agent-server / enterprise exposing only /api/v1/settings.
+        rc=0
+        vl_http_request cloud GET "$VOIDLINK_API_BASE/api/v1/settings" "" 20 0 || rc=$?
+        if (( rc == 0 )); then
+          VL_API_GEN="v1"
+          VL_KEY_SCOPE_NOTE="settings-verified"
+          VL_KEY_AUTH_TYPE="bearer"
+          VL_KEY_ID="$(vl_key_hash_id "$candidate")"
+          VL_KEY_USER_ID=""
+          VL_KEY_NAME="openhands"
+        else
+          if [[ -z "$save_prev" ]]; then VL_OH_KEY="$old_key"; fi
+          VL_AUTH_STATUS="none"
+          return "$rc"
+        fi
+      else
+        if [[ -z "$save_prev" ]]; then VL_OH_KEY="$old_key"; fi
+        VL_AUTH_STATUS="none"
+        return "$rc"
+      fi
+    fi
+  else
+    if [[ -z "$save_prev" ]]; then VL_OH_KEY="$old_key"; fi
+    VL_AUTH_STATUS="none"
+    return "$rc"
+  fi
+
+  [[ -n "$VL_KEY_ID" && "$VL_KEY_ID" != "null" ]] || VL_KEY_ID="$(vl_key_hash_id "$candidate")"
+  [[ -n "$VL_KEY_USER_ID" && "$VL_KEY_USER_ID" != "null" ]] || VL_KEY_USER_ID="$VL_KEY_ID"
+  # Explicit org override wins; otherwise use the key's own org_id from Cloud so org-scoped
+  # keys send X-Org-Id automatically. Personal keys have empty org_id (Cloud infers default).
+  if [[ -n "${VOIDLINK_ORG_ID:-}" ]]; then
+    VL_ORG_ID="$VOIDLINK_ORG_ID"
+  elif [[ -n "${VL_KEY_ORG_ID:-}" && "$VL_KEY_ORG_ID" != "null" ]]; then
+    VL_ORG_ID="$VL_KEY_ORG_ID"
+  fi
+  VL_AUTH_STATUS="verified"
+  VL_ACTIVE_KEY_SOURCE="validated"
+  VL_VALIDATED_AT="$(vl_iso8601)"
+  VL_LAST_HTTP_ERROR=""
   return 0
 }
 
-vl_auth_save_meta() {
-  local json
-  json="$(jq -nc \
-    --arg login "$VL_USER_LOGIN" \
-    --arg id "$VL_USER_ID" \
-    --arg name "$VL_USER_NAME" \
-    --arg token_type "$VL_TOKEN_TYPE" \
-    --arg expires_at "$VL_TOKEN_EXPIRES" \
-    --arg scopes "$VL_TOKEN_SCOPES" \
-    --arg codespace_access "$VL_CS_ACCESS" \
+vl_auth_save() {
+  local key="$1" meta
+  key="$(vl_sanitize_key "$key")" || return 96
+  local tmp
+  tmp="$(vl_tmpfile staged_key)" || return 1
+  printf '%s' "$key" > "$tmp"
+  chmod 600 "$tmp" 2>/dev/null || true
+  mkdir -p "$VOIDLINK_CRED_DIR" && chmod 700 "$VOIDLINK_CRED_DIR"
+  if ! mv -f "$tmp" "$KEY_FILE"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  chmod 600 "$KEY_FILE" 2>/dev/null || true
+  # Verify on-disk round-trip before declaring saved.
+  if [[ "$(cat "$KEY_FILE" 2>/dev/null)" != "$key" ]]; then
+    vl_log ERROR "Saved OpenHands key failed read-back verification"
+    return 1
+  fi
+  meta="$(jq -nc \
+    --arg status "verified" \
+    --arg key_id "$VL_KEY_ID" \
+    --arg key_name "$VL_KEY_NAME" \
+    --arg user_id "$VL_KEY_USER_ID" \
+    --arg org_id "$VL_KEY_ORG_ID" \
+    --arg auth_type "$VL_KEY_AUTH_TYPE" \
+    --arg scope "$VL_KEY_SCOPE_NOTE" \
+    --arg api_gen "$VL_API_GEN" \
+    --arg api_base "$VOIDLINK_API_BASE" \
+    --arg fp "$(vl_key_fingerprint "$key")" \
     --arg validated_at "$VL_VALIDATED_AT" \
-    --arg api_host "$VL_API_BASE" \
-    '{login: $login, id: $id, name: $name, token_type: $token_type,
-      expires_at: $expires_at, scopes: $scopes, codespace_access: $codespace_access,
-      validated_at: $validated_at, api_host: $api_host}')" || return 1
-  vl_atomic_write_str "$AUTH_FILE" "$json"
+    '{schema_version: 3, provider: "openhands", status: $status, key_id: $key_id, key_name: $key_name,
+      user_id: $user_id, org_id: $org_id, auth_type: $auth_type, scope: $scope, api_gen: $api_gen,
+      api_base: $api_base, fingerprint: $fp, validated_at: $validated_at}')"
+  vl_atomic_write_str "$AUTH_FILE" "$meta" || return 1
+  VL_OH_KEY="$key"
+  VL_ACTIVE_KEY_SOURCE="file"
+  return 0
 }
 
-# Relocates a v1 ~/.config/voidlink/github_pat into credentials/token (0600).
-# Never claims authentication: the caller still validates against GitHub /user.
-vl_auth_migrate_legacy_token() {
-  local legacy="$VOIDLINK_HOME/github_pat"
-  [[ "$VOIDLINK_HOME" == "$HOME/.config/voidlink" ]] || return 1
-  [[ ! -e "$TOKEN_FILE" && -s "$legacy" ]] || return 1
-  [[ "$(vl_owner_uid "$legacy")" == "$(id -u)" ]] || return 1
-  chmod 600 "$legacy" 2>/dev/null || true
-  local raw clean
-  raw="$(cat "$legacy" 2>/dev/null || true)"
-  if ! clean="$(vl_sanitize_token "$raw")"; then
-    vl_log WARN "Legacy v1 github_pat failed format check; left untouched"
-    return 1
-  fi
-  vl_atomic_write_str "$TOKEN_FILE" "$clean" || return 1
-  chmod 600 "$TOKEN_FILE" 2>/dev/null || true
-  # Only remove the old copy after the new 0600 credential is verified on disk.
-  if [[ "$(cat "$TOKEN_FILE" 2>/dev/null)" == "$clean" && "$(vl_perms "$TOKEN_FILE")" == "600" ]]; then
-    rm -f "$legacy" 2>/dev/null || true
-    vl_log INFO "Migrated v1 github_pat to credentials/token (pending GitHub validation)"
-    VL_TOKEN="$clean"
-    VL_ACTIVE_TOKEN_SOURCE="file"
-    return 0
-  fi
-  return 1
-}
-
-vl_auth_load_token() {
-  [[ -n "${VL_TOKEN:-}" ]] && return 0
-  vl_auth_migrate_legacy_token && return 0
-  if [[ -s "$TOKEN_FILE" ]]; then
-    local raw clean
-    raw="$(cat "$TOKEN_FILE" 2>/dev/null || true)"
-    if clean="$(vl_sanitize_token "$raw")"; then
-      VL_TOKEN="$clean"
-      VL_ACTIVE_TOKEN_SOURCE="file"
-      return 0
-    fi
-    vl_log WARN "Stored token file failed format check"
-    return 1
-  fi
-  if [[ -n "${VOIDLINK_PAT:-}" ]]; then
+vl_auth_load_saved() {
+  # Environment override (never saved unless VOIDLINK_SAVE_ENV_KEY=1).
+  local env_key="${VOIDLINK_OH_KEY:-${OPENHANDS_API_KEY:-}}"
+  if [[ -n "$env_key" ]]; then
     local clean
-    if clean="$(vl_sanitize_token "$VOIDLINK_PAT")"; then
-      VL_TOKEN="$clean"
-      VL_ACTIVE_TOKEN_SOURCE="env"
-      return 0
-    fi
-    VL_API_MESSAGE="VOIDLINK_PAT environment variable has an invalid format."
-    return 1
-  fi
-  return 1
-}
-
-vl_auth_persist_token() {
-  local token="$1"
-  vl_atomic_write_str "$TOKEN_FILE" "$token" || {
-    VL_API_MESSAGE="Failed to write credential file securely at $TOKEN_FILE"
-    return 1
-  }
-  chmod 600 "$TOKEN_FILE" 2>/dev/null || true
-  VL_TOKEN="$token"
-  VL_ACTIVE_TOKEN_SOURCE="file"
-  vl_auth_save_meta
-}
-
-# Validates candidate against GitHub /user and /user/codespaces.
-# Returns: 0 full access | 1 bad credentials (401) | 2 missing Codespaces permission
-#          3 network unreachable | 4 other HTTP error | 5 malformed token
-vl_auth_validate() {
-  local candidate="$1" clean prev_token
-  if ! clean="$(vl_sanitize_token "$candidate")"; then
-    VL_ERR_KIND="validation"
-    VL_API_MESSAGE="Empty or malformed token. Paste a valid GitHub Personal Access Token (no spaces or line breaks)."
-    return 5
-  fi
-
-  prev_token="${VL_TOKEN:-}"
-  VL_TOKEN="$clean"
-  VL_AUTH_WARNING=""
-
-  if ! vl_api_request GET "/user"; then
-    local kind="$VL_ERR_KIND"
-    if [[ "$kind" == "auth" ]]; then
-      VL_AUTH_STATUS="invalid"
-      VL_API_MESSAGE="${VL_API_MESSAGE:-Bad credentials} (HTTP 401 — token is invalid, expired, or revoked)."
-      [[ -z "$prev_token" ]] && VL_TOKEN=""
-      return 1
-    elif [[ "$kind" == "network" ]]; then
-      VL_TOKEN="$prev_token"
-      return 3
-    else
-      VL_TOKEN="$prev_token"
-      return 4
-    fi
-  fi
-
-  VL_USER_LOGIN="$(jq -r '.login // ""' "$VL_BODY_FILE")"
-  VL_USER_ID="$(jq -r '.id // "" | tostring' "$VL_BODY_FILE")"
-  VL_USER_NAME="$(jq -r '.name // ""' "$VL_BODY_FILE")"
-  VL_TOKEN_TYPE="$(vl_auth_detect_type "$clean")"
-  VL_TOKEN_EXPIRES="$VL_HDR_EXPIRES"
-  VL_TOKEN_SCOPES="$VL_HDR_SCOPES"
-  VL_VALIDATED_AT="$(vl_iso8601)"
-  vl_auth_update_expiry_warning
-
-  if [[ -z "$VL_USER_LOGIN" ]]; then
-    VL_TOKEN="$prev_token"
-    VL_ERR_KIND="unknown"
-    VL_API_MESSAGE="GitHub /user response did not include an account login."
-    return 4
-  fi
-
-  # Probe Codespaces permission using the official Codespaces list endpoint.
-  if vl_api_request GET "/user/codespaces?per_page=1"; then
-    VL_CS_ACCESS="yes"
-    VL_AUTH_STATUS="verified"
-    VL_TOKEN="$clean"
-    vl_log INFO "Authenticated @$VL_USER_LOGIN ($VL_TOKEN_TYPE token); Codespaces permission verified"
-    return 0
-  fi
-
-  local kind="$VL_ERR_KIND"
-  if [[ "$kind" == "forbidden" || "$kind" == "not_found" ]]; then
-    VL_CS_ACCESS="no"
-    VL_AUTH_STATUS="limited"
-    local remedy
-    if [[ "$VL_TOKEN_TYPE" == "classic" ]]; then
-      remedy="Classic PAT requires the 'codespace' scope (and SSO authorization if enforced by an organization)."
-    elif [[ "$VL_TOKEN_TYPE" == "fine-grained" ]]; then
-      remedy="Fine-grained PAT requires Account permissions -> Codespaces: Read and write, plus access to target repositories (Contents: Read)."
-    else
-      remedy="Token identity is valid, but GitHub denied /user/codespaces. Grant Codespaces read/write permission."
-    fi
-    VL_API_MESSAGE="${VL_API_MESSAGE} ${remedy}"
-    VL_TOKEN="$clean"
-    vl_log WARN "Identity @$VL_USER_LOGIN verified but Codespaces permission missing"
-    return 2
-  elif [[ "$kind" == "network" ]]; then
-    VL_CS_ACCESS="unknown"
-    VL_TOKEN="$prev_token"
-    return 3
-  fi
-
-  VL_CS_ACCESS="unknown"
-  VL_TOKEN="$clean"
-  return 4
-}
-
-vl_auth_permission_help_text() {
-  cat <<'EOF'
-Fine-grained PAT : Settings -> Developer settings -> Personal access tokens ->
-                   Fine-grained tokens -> Account permissions -> Codespaces = Read and write
-                   + Repository access to the repos you will open (Contents: Read).
-Classic PAT      : Enable the 'codespace' scope (and 'repo' to create Codespaces
-                   on private repositories). Authorize SSO if your org requires it.
-EOF
-}
-
-# Renders the native (non-dialog) authentication screen.
-vl_render_auth_screen() {
-  local err="${1-}"
-  vl_clear
-  vl_render_brand
-  printf '\n'
-  vl_panel_begin "SECURE AUTHENTICATION" "FIRST-LINK UPLINK"
-  vl_panel_line "${C_BRIGHT}GitHub Personal Access Token required${C_PANEL}"
-  vl_panel_line "${C_MUTED}Your token is validated directly against api.github.com.${C_PANEL}"
-  vl_panel_line "${C_MUTED}Typing is hidden. Stored locally with mode 600 in Termux private home.${C_PANEL}"
-  vl_panel_sep
-  vl_panel_line "${C_EMBER}Fine-grained:${C_PANEL} Account perms ${G_PTR} Codespaces: Read and write"
-  vl_panel_line "${C_EMBER}Classic PAT :${C_PANEL} Enable the 'codespace' scope (+ repo for private repos)"
-  if [[ -n "$err" ]]; then
-    vl_panel_sep
-    vl_panel_line "${C_CRIMSON}${C_BOLD}[REJECTED / ERROR]${C_PANEL}"
-    local wrapped="$err"
-    while (( $(vl_visible_len "$wrapped") > VL_W - 6 )); do
-      vl_panel_line "${C_EMBER}${wrapped:0:$((VL_W - 6))}${C_PANEL}"
-      wrapped="${wrapped:$((VL_W - 6))}"
-    done
-    vl_panel_line "${C_EMBER}${wrapped}${C_PANEL}"
-  fi
-  vl_panel_end
-  printf '\n'
-}
-
-# Popup loop. Returns 0 when authenticated (full or user-accepted limited), 1 on cancel.
-vl_auth_popup() {
-  local err_detail="${1-}" attempts=0 token="" rc=0 choice=""
-  while true; do
-    token=""
-    if vl_dialog_available; then
-      local msg="Paste your GitHub Personal Access Token.\nTyping is hidden. Never share your token."
-      if [[ -n "$err_detail" ]]; then
-        msg="${err_detail}\n\n${msg}"
-      fi
-      local h_lines=$(( VL_LINES ))
-      if [[ -n "$err_detail" && "$h_lines" -ge 18 ]]; then
-        vl_dialog_init_rc
-        local w=$(( VL_COLS - 4 ))
-        (( w > 68 )) && w=68
-        vl_dialog_run --backtitle "VOIDLINK // SECURE UPLINK" \
-          --title " GITHUB AUTHENTICATION " --insecure \
-          --passwordbox "$msg" 15 "$w"
-        rc=$?
+    if clean="$(vl_sanitize_key "$env_key")"; then
+      VL_OH_KEY="$clean"
+      VL_ACTIVE_KEY_SOURCE="env"
+      if [[ -f "$AUTH_FILE" ]] && jq -e 'type == "object"' "$AUTH_FILE" >/dev/null 2>&1; then
+        VL_KEY_ID="$(jq -r '.key_id // ""' "$AUTH_FILE")"
+        VL_KEY_NAME="$(jq -r '.key_name // ""' "$AUTH_FILE")"
+        VL_KEY_USER_ID="$(jq -r '.user_id // ""' "$AUTH_FILE")"
+        VL_KEY_ORG_ID="$(jq -r '.org_id // ""' "$AUTH_FILE")"
+        VL_VALIDATED_AT="$(jq -r '.validated_at // ""' "$AUTH_FILE")"
+        VL_AUTH_STATUS="$(jq -r '.status // "offline"' "$AUTH_FILE")"
       else
-        vl_dialog_password " GITHUB AUTHENTICATION " "$msg"
-        rc=$?
-      fi
-      if (( rc == 125 )); then
-        vl_render_auth_screen "$err_detail"
-        vl_read_secret "  ${C_CRIMSON}GITHUB PAT${C_RESET} ${C_MUTED}(hidden, blank cancels)${C_RESET}: " token || return 1
-      elif (( rc == 0 )); then
-        token="$VL_DIALOG_RESULT"
-      else
-        vl_clear
-        vl_log INFO "Authentication popup cancelled (dialog rc=$rc)"
-        return 1
-      fi
-    else
-      vl_render_auth_screen "$err_detail"
-      vl_read_secret "  ${C_CRIMSON}GITHUB PAT${C_RESET} ${C_MUTED}(hidden, blank cancels)${C_RESET}: " token || return 1
-    fi
-
-    if [[ -z "${token//[$' \t\r\n']/}" ]]; then
-      vl_clear
-      return 1
-    fi
-
-    vl_clear
-    vl_render_brand
-    printf '\n'
-    vl_spinner_start "Validating token with GitHub API (/user + /user/codespaces)"
-    vl_auth_validate "$token"
-    rc=$?
-    vl_spinner_stop ""
-    err_detail="$VL_API_MESSAGE"
-
-    case "$rc" in
-      0)
-        if ! vl_auth_persist_token "$token"; then
-          err_detail="$VL_API_MESSAGE"
-          (( attempts++ ))
-          continue
-        fi
-        # Clear other account's cached targets if the GitHub identity changed.
-        vl_cache_belongs_to_user "$VL_USER_LOGIN" || vl_account_reset
-        vl_notify OK "GitHub confirmed identity: @${VL_USER_LOGIN} — Codespaces access verified."
-        if [[ -n "$VL_AUTH_WARNING" ]]; then
-          vl_notify WARN "$VL_AUTH_WARNING"
-        fi
-        vl_pause
-        return 0
-        ;;
-      2)
-        vl_clear
-        vl_render_brand
-        printf '\n'
-        vl_panel_begin "PERMISSION WARNING" "IDENTITY OK / CODESPACES DENIED"
-        vl_panel_line "${C_OK}GitHub identity confirmed:${C_PANEL} @${VL_USER_LOGIN}"
-        vl_panel_line "${C_WARN}Codespaces API access is NOT granted to this token.${C_PANEL}"
-        vl_panel_sep
-        while IFS= read -r line; do
-          vl_panel_line "${C_MUTED}${line}${C_PANEL}"
-        done < <(vl_auth_permission_help_text)
-        vl_panel_end
-        printf '\n  [1] Re-enter a token with Codespaces permission\n'
-        printf '  [2] Save token and continue in LIMITED mode (discovery/start/stop disabled)\n'
-        printf '  [0] Cancel\n'
-        vl_read_line "  ${C_CRIMSON}CHOICE${C_RESET} ${G_PTR} " choice || return 1
-        case "${choice//[$' \t\r']/}" in
-          1) continue ;;
-          2)
-            vl_cache_belongs_to_user "$VL_USER_LOGIN" || vl_account_reset
-            vl_auth_persist_token "$token" || return 1
-            vl_notify WARN "Saved @${VL_USER_LOGIN} in LIMITED mode. Codespaces operations require permission."
-            vl_pause
-            return 0
-            ;;
-          *) return 1 ;;
-        esac
-        ;;
-      3)
-        vl_clear
-        vl_notify ERROR "Network unreachable: $err_detail"
-        printf '\n  %bVOIDLINK never claims authentication succeeded without GitHub confirmation.%b\n' "$C_MUTED" "$C_RESET"
-        printf '  [1] Retry connection   [2] Re-enter token   [0] Cancel\n'
-        vl_read_line "  ${C_CRIMSON}CHOICE${C_RESET} ${G_PTR} " choice || return 1
-        case "${choice//[$' \t\r']/}" in
-          1|2) continue ;;
-          *) return 1 ;;
-        esac
-        ;;
-      *)
-        (( attempts++ ))
-        vl_notify ERROR "${err_detail:-Token validation failed.}"
-        if (( attempts >= 5 )); then
-          vl_read_line "  ${C_WARN}5 failed attempts.${C_RESET} Press Enter to retry, or type q to cancel: " choice || return 1
-          [[ "${choice,,}" == "q" ]] && return 1
-          attempts=0
-        else
-          sleep 1
-        fi
-        ;;
-    esac
-  done
-}
-
-# Startup flow: preserve valid credentials offline; only quarantine on confirmed 401.
-vl_auth_bootstrap() {
-  VL_AUTH_NOTICE=""
-  vl_auth_load_meta || true
-
-  if ! vl_auth_load_token; then
-    VL_AUTH_STATUS="none"
-    if ! vl_auth_popup "${VL_API_MESSAGE:-}"; then
-      vl_notify INFO "Authentication cancelled. Run 'voidlink' whenever you are ready to link GitHub."
-      return 1
-    fi
-    return 0
-  fi
-
-  local cached_login="$VL_USER_LOGIN"
-  vl_spinner_start "Verifying saved GitHub session"
-  vl_auth_validate "$VL_TOKEN"
-  local rc=$?
-  vl_spinner_stop ""
-
-  case "$rc" in
-    0)
-      vl_cache_belongs_to_user "$VL_USER_LOGIN" || vl_account_reset
-      vl_auth_save_meta || true
-      if [[ "$VL_ACTIVE_TOKEN_SOURCE" == "env" && "${VOIDLINK_SAVE_ENV_PAT:-0}" == "1" ]]; then
-        vl_auth_persist_token "$VL_TOKEN" || true
-      fi
-      return 0
-      ;;
-    2)
-      vl_cache_belongs_to_user "$VL_USER_LOGIN" || vl_account_reset
-      vl_auth_save_meta || true
-      VL_AUTH_NOTICE="Token is valid for @$VL_USER_LOGIN but lacks Codespaces permission. Use [10] Auth settings to replace it."
-      return 0
-      ;;
-    3|4)
-      # Network failure, rate limit, or 5xx: NEVER delete saved credentials.
-      if [[ -n "$cached_login" ]]; then
         VL_AUTH_STATUS="offline"
-        VL_USER_LOGIN="$cached_login"
-        VL_AUTH_NOTICE="GitHub unreachable (${VL_ERR_KIND}): $VL_API_MESSAGE Saved credentials kept; cached data shown until reconnected."
-        vl_cache_mark_stale "$VL_API_MESSAGE" || true
-        return 0
+        VL_KEY_ID="$(vl_key_hash_id "$clean")"
       fi
-      vl_notify WARN "$VL_API_MESSAGE"
-      vl_auth_popup "Could not reach GitHub to verify saved token: $VL_API_MESSAGE"
-      return $?
-      ;;
-    1)
-      if [[ "$VL_ACTIVE_TOKEN_SOURCE" == "file" && -f "$TOKEN_FILE" ]]; then
-        local rejected
-        rejected="$TOKEN_FILE.rejected.$(vl_now)"
-        mv -f "$TOKEN_FILE" "$rejected" 2>/dev/null || rm -f "$TOKEN_FILE"
-        chmod 600 "$rejected" 2>/dev/null || true
-        vl_log WARN "Quarantined 401-rejected token file at $rejected"
+      if [[ -n "${VOIDLINK_ORG_ID:-}" ]]; then
+        VL_ORG_ID="$VOIDLINK_ORG_ID"
+      elif [[ -n "${VL_KEY_ORG_ID:-}" && "$VL_KEY_ORG_ID" != "null" ]]; then
+        VL_ORG_ID="$VL_KEY_ORG_ID"
       fi
-      VL_TOKEN=""
-      VL_AUTH_STATUS="none"
-      vl_clear
-      vl_notify WARN "GitHub rejected the saved token (401 Bad credentials — expired or revoked). Please authenticate again."
-      vl_auth_popup "Saved token was rejected by GitHub (401)."
-      return $?
-      ;;
-  esac
-  return 1
+      if [[ "${VOIDLINK_SAVE_ENV_KEY:-0}" == "1" ]]; then
+        if vl_auth_validate "$clean" keep; then vl_auth_save "$clean" || true; fi
+      fi
+      return 0
+    fi
+  fi
+
+  [[ -f "$KEY_FILE" ]] || { VL_AUTH_STATUS="none"; return 1; }
+  local raw clean
+  raw="$(cat "$KEY_FILE" 2>/dev/null || true)"
+  if ! clean="$(vl_sanitize_key "$raw")"; then
+    VL_AUTH_STATUS="none"
+    VL_AUTH_NOTICE="Saved OpenHands key file is malformed; please re-authenticate."
+    return 1
+  fi
+  VL_OH_KEY="$clean"
+  VL_ACTIVE_KEY_SOURCE="file"
+  if [[ -f "$AUTH_FILE" ]] && jq -e 'type == "object" and .provider == "openhands"' "$AUTH_FILE" >/dev/null 2>&1; then
+    local saved_base
+    saved_base="$(jq -r '.api_base // ""' "$AUTH_FILE")"
+    if [[ -z "${VOIDLINK_API_BASE_SET:-}" && -n "$saved_base" ]]; then
+      VOIDLINK_API_BASE="$saved_base"
+    fi
+    VL_KEY_ID="$(jq -r '.key_id // ""' "$AUTH_FILE")"
+    VL_KEY_NAME="$(jq -r '.key_name // ""' "$AUTH_FILE")"
+    VL_KEY_USER_ID="$(jq -r '.user_id // ""' "$AUTH_FILE")"
+    VL_KEY_ORG_ID="$(jq -r '.org_id // ""' "$AUTH_FILE")"
+    VL_KEY_AUTH_TYPE="$(jq -r '.auth_type // ""' "$AUTH_FILE")"
+    VL_KEY_SCOPE_NOTE="$(jq -r '.scope // ""' "$AUTH_FILE")"
+    VL_API_GEN="$(jq -r '.api_gen // "v1"' "$AUTH_FILE")"
+    VL_VALIDATED_AT="$(jq -r '.validated_at // ""' "$AUTH_FILE")"
+    VL_AUTH_STATUS="$(jq -r 'if .status == "verified" then "verified" else "offline" end' "$AUTH_FILE")"
+  else
+    VL_AUTH_STATUS="offline"
+    VL_KEY_ID="$(vl_key_hash_id "$clean")"
+  fi
+  if [[ -n "${VOIDLINK_ORG_ID:-}" ]]; then
+    VL_ORG_ID="$VOIDLINK_ORG_ID"
+  elif [[ -n "${VL_KEY_ORG_ID:-}" && "$VL_KEY_ORG_ID" != "null" ]]; then
+    VL_ORG_ID="$VL_KEY_ORG_ID"
+  fi
+  return 0
 }
 
-vl_auth_revalidate_interactive() {
-  if ! vl_auth_load_token; then
-    vl_auth_popup ""
-    return $?
+# Revalidate saved key on startup: transient outage keeps key (OFFLINE mode);
+# a real HTTP 401 quarantines the rejected key so it is never silently reused.
+vl_auth_startup_check() {
+  [[ -n "${VL_OH_KEY:-}" ]] || return 1
+  local rc=0
+  vl_auth_validate "$VL_OH_KEY" keep || rc=$?
+  if (( rc == 0 )); then
+    vl_auth_save "$VL_OH_KEY" || true
+    return 0
   fi
-  vl_spinner_start "Revalidating GitHub identity & Codespaces permission"
-  vl_auth_validate "$VL_TOKEN"
-  local rc=$?
-  vl_spinner_stop ""
-  case "$rc" in
-    0)
-      vl_auth_save_meta || true
-      vl_notify OK "Verified @${VL_USER_LOGIN} — Codespaces Read/Write available."
-      ;;
-    2)
-      vl_auth_save_meta || true
-      vl_notify WARN "Identity @${VL_USER_LOGIN} valid, but Codespaces access denied: $VL_API_MESSAGE"
-      ;;
-    3)
-      VL_AUTH_STATUS="offline"
-      vl_notify ERROR "Offline: $VL_API_MESSAGE"
-      ;;
-    1)
-      VL_AUTH_STATUS="invalid"
-      vl_notify ERROR "$VL_API_MESSAGE Use 'Replace token' below or [11] Disconnect."
-      ;;
-    *)
-      vl_notify ERROR "$VL_API_MESSAGE"
-      ;;
-  esac
+  if (( rc == 91 )); then
+    local qfile
+    qfile="$KEY_FILE.rejected.$(vl_now)"
+    if [[ "$VL_ACTIVE_KEY_SOURCE" == "file" && -f "$KEY_FILE" ]]; then
+      mv -f "$KEY_FILE" "$qfile" 2>/dev/null || true
+      chmod 600 "$qfile" 2>/dev/null || true
+    fi
+    rm -f "$AUTH_FILE" 2>/dev/null || true
+    VL_AUTH_STATUS="none"
+    VL_OH_KEY=""
+    VL_ACTIVE_KEY_SOURCE="none"
+    vl_account_reset >/dev/null 2>&1 || true
+    VL_AUTH_NOTICE="OpenHands rejected the saved API key (HTTP 401 — revoked or invalid). Enter a valid key."
+    vl_log WARN "Saved OpenHands API key rejected with 401; quarantined"
+    return 91
+  fi
+  if [[ -n "$VL_KEY_ID" ]]; then
+    VL_AUTH_STATUS="offline"
+    VL_AUTH_WARNING="OpenHands API unreachable (${VL_LAST_HTTP_KIND}); running from saved metadata. Live actions will retry."
+    vl_telem_mark_stale "$VL_LAST_HTTP_ERROR" >/dev/null 2>&1 || true
+    return 97
+  fi
+  VL_AUTH_STATUS="none"
   return "$rc"
 }
 
-# Menu [10] — GitHub authentication settings.
-vl_auth_settings() {
+# First-launch (or re-auth) hidden API key prompt. Saves ONLY after live verification.
+vl_auth_prompt() {
+  local reason="${1:-}" key="" rc=0 attempts=0
+  vl_clear
+  vl_render_wallpaper_banner
+  printf '\n'
+  vl_panel_begin "OPENHANDS UPLINK KEY" "FIRST LAUNCH / RE-AUTH"
+  [[ -z "$reason" ]] || vl_panel_line "${C_WARN}$(vl_truncate "$reason" $(( VL_W - 6 )))${C_PANEL}"
+  vl_panel_line "${C_TEXT}Enter your OpenHands API key (${C_ICE}sk-oh-…${C_TEXT}).${C_PANEL}"
+  vl_panel_line "${C_MUTED}Create/manage keys at https://app.all-hands.dev/settings/api-keys${C_PANEL}"
+  vl_panel_line "${C_MUTED}Verified live before saving to credentials/openhands_key (0600).${C_PANEL}"
+  vl_panel_line "${C_MUTED}Nothing is executed on this phone; it only controls your sandbox.${C_PANEL}"
+  vl_panel_end
+
+  while (( attempts < 3 )); do
+    attempts=$(( attempts + 1 ))
+    key=""
+    if vl_dialog_available && [[ "${VOIDLINK_FORCE_NATIVE_AUTH:-0}" != "1" ]]; then
+      vl_dialog_passwordbox "OpenHands API Key" "Paste your OpenHands API key (sk-oh-…).\nLeave blank / Cancel to abort." key || return 1
+    else
+      printf '\n'
+      vl_read_secret "  ${C_CRIMSON}${C_BOLD}OPENHANDS API KEY${C_RESET} ${C_MUTED}(hidden):${C_RESET} " key || return 1
+    fi
+    [[ -n "${key//[[:space:]]/}" ]] || { vl_notify WARN "No key entered — authentication cancelled."; return 1; }
+
+    vl_spinner_start "Verifying OpenHands API key with ${VOIDLINK_API_BASE#https://}"
+    rc=0
+    vl_auth_validate "$key" keep || rc=$?
+    if (( rc == 0 )); then
+      if vl_auth_save "$key"; then
+        vl_spinner_stop OK "Authenticated with OpenHands (${VL_KEY_SCOPE_NOTE}, key $(vl_key_fingerprint "$key"))."
+        VL_AUTH_NOTICE=""
+        VL_AUTH_WARNING=""
+        vl_state_set_str api_gen "$VL_API_GEN" || true
+        return 0
+      fi
+      vl_spinner_stop FAIL "Key verified but could not be written securely to $KEY_FILE."
+      return 1
+    fi
+    vl_spinner_stop ""
+    case "$rc" in
+      91) vl_notify ERROR "OpenHands rejected this key (HTTP 401 Unauthorized). Nothing was saved." ;;
+      92) vl_notify ERROR "OpenHands account quota/billing block (HTTP 402): ${VL_LAST_HTTP_ERROR}" ;;
+      96) vl_notify ERROR "${VL_LAST_HTTP_ERROR}" ;;
+      *)  vl_notify ERROR "Could not verify key (${VL_LAST_HTTP_KIND}): ${VL_LAST_HTTP_ERROR}" ;;
+    esac
+    if (( rc != 91 && rc != 96 )); then
+      vl_notify WARN "Check internet/DNS or set VOIDLINK_API_BASE for a self-hosted OpenHands server."
+    fi
+  done
+  return 1
+}
+
+vl_require_live_auth() {
+  if [[ -z "${VL_OH_KEY:-}" ]]; then
+    vl_notify ERROR "Not authenticated. Configure your OpenHands API key first ([11])."
+    VL_ERROR_SHOWN=1
+    return 96
+  fi
+  if [[ "$VL_AUTH_STATUS" == "offline" ]]; then
+    local rc=0
+    vl_spinner_start "Revalidating OpenHands connectivity"
+    vl_auth_validate "$VL_OH_KEY" keep || rc=$?
+    if (( rc == 0 )); then
+      vl_auth_save "$VL_OH_KEY" || true
+      vl_spinner_stop ""
+      return 0
+    fi
+    vl_spinner_stop ""
+    if (( rc == 91 )); then
+      vl_auth_startup_check || true
+    fi
+    vl_notify ERROR "OpenHands unreachable (${VL_LAST_HTTP_KIND}): ${VL_LAST_HTTP_ERROR}"
+    VL_ERROR_SHOWN=1
+    return "$rc"
+  fi
+  return 0
+}
+
+vl_auth_settings_menu() {
+  local choice="" fp="none" mode="none" kmode="none"
+  [[ -z "${VL_OH_KEY:-}" ]] || fp="$(vl_key_fingerprint "$VL_OH_KEY")"
+  [[ ! -f "$KEY_FILE" ]] || mode="$(vl_perms "$KEY_FILE")"
+  [[ ! -f "$SSH_KEY_PATH" ]] || kmode="$(vl_perms "$SSH_KEY_PATH")"
   while true; do
     vl_clear
     vl_render_brand
     printf '\n'
-    local tok_len=0 src_desc=""
-    if [[ -n "${VL_TOKEN:-}" ]]; then tok_len=${#VL_TOKEN}; fi
-    case "$VL_ACTIVE_TOKEN_SOURCE" in
-      file) src_desc="$TOKEN_FILE (mode $(vl_perms "$TOKEN_FILE"))" ;;
-      env)  src_desc="Environment variable VOIDLINK_PAT (not written to disk)" ;;
-      *)    src_desc="No credential loaded" ;;
-    esac
-    local exp_display="${VL_TOKEN_EXPIRES:-Not reported by GitHub}"
-    [[ -n "$VL_AUTH_WARNING" ]] && exp_display="${exp_display} [WARNING: expiring soon]"
-
-    local status_color="$C_OK"
-    [[ "$VL_AUTH_STATUS" == "limited" ]] && status_color="$C_WARN"
-    [[ "$VL_AUTH_STATUS" == "offline" || "$VL_AUTH_STATUS" == "none" || "$VL_AUTH_STATUS" == "invalid" ]] && status_color="$C_CRIMSON"
-
-    vl_panel_begin "GITHUB AUTHENTICATION SETTINGS" "IDENTITY & CREDENTIALS"
-    vl_kv "STATUS" "${status_color}${VL_AUTH_STATUS^^}${C_PANEL}"
-    vl_kv "USER" "@${VL_USER_LOGIN:-none} ${C_MUTED}${VL_USER_NAME:+(}${VL_USER_NAME}${VL_USER_NAME:+)}${C_PANEL}"
-    vl_kv "TOKEN" "${VL_TOKEN_TYPE} PAT (${tok_len} chars — value never displayed)"
-    vl_kv "STORAGE" "$(vl_truncate "$src_desc" $(( VL_W - 14 )))"
-    vl_kv "DIR MODE" "$(vl_perms "$VOIDLINK_CRED_DIR") ($VOIDLINK_CRED_DIR)"
-    vl_kv "EXPIRES" "$exp_display"
-    if [[ "$VL_TOKEN_TYPE" == "classic" ]]; then
-      vl_kv "SCOPES" "${VL_TOKEN_SCOPES:-none reported}"
-    else
-      vl_kv "SCOPES" "Fine-grained permissions (checked live via /user/codespaces)"
-    fi
-    vl_kv "CS ACCESS" "${VL_CS_ACCESS^^}"
+    vl_panel_begin "API KEY & SECURITY" "OPENHANDS"
+    vl_kv "STATUS" "$( [[ "$VL_AUTH_STATUS" == "verified" ]] && printf '%b%s VERIFIED%b' "$C_OK" "$G_DOT_ON" "$C_PANEL" || printf '%b%s%b' "$C_WARN" "${VL_AUTH_STATUS^^}" "$C_PANEL" )"
+    vl_kv "KEY" "${C_ICE}${fp}${C_PANEL}  ${C_MUTED}source:${VL_ACTIVE_KEY_SOURCE} file:${mode}${C_PANEL}"
+    vl_kv "KEY ID" "${C_TEXT}$(vl_truncate "${VL_KEY_ID:-unknown}" $(( VL_W - 15 )))${C_PANEL}"
+    vl_kv "NAME" "$(vl_truncate "${VL_KEY_NAME:-unknown}" $(( VL_W - 15 )))"
+    vl_kv "USER" "$(vl_truncate "${VL_KEY_USER_ID:-unknown}" $(( VL_W - 15 )))"
+    vl_kv "ORG" "$(vl_truncate "${VL_KEY_ORG_ID:-default/personal}" $(( VL_W - 15 )))"
+    vl_kv "SCOPE" "${VL_KEY_SCOPE_NOTE:-unknown}  ${C_MUTED}api:${VL_API_GEN}${C_PANEL}"
+    vl_kv "API" "${C_CYAN}$(vl_truncate "$VOIDLINK_API_BASE" $(( VL_W - 15 )))${C_PANEL}"
     vl_kv "CHECKED" "${VL_VALIDATED_AT:-never}"
+    vl_kv "SSH KEY" "${kmode}  ${C_MUTED}session keys: RAM/tmpfs only${C_PANEL}"
     vl_panel_end
     printf '\n'
-    printf '  %b[1]%b Revalidate token with GitHub now\n' "$C_CRIMSON$C_BOLD" "$C_RESET"
-    printf '  %b[2]%b Replace Personal Access Token\n' "$C_CRIMSON$C_BOLD" "$C_RESET"
-    printf '  %b[3]%b Permission setup & revocation instructions\n' "$C_CRIMSON$C_BOLD" "$C_RESET"
-    printf '  %b[0]%b Back to dashboard\n' "$C_MUTED" "$C_RESET"
-    local choice=""
-    printf '\n'
-    vl_read_line "  ${C_CRIMSON}AUTH${C_RESET} ${G_PTR} " choice || return 0
+    vl_panel_begin "SECURITY ACTIONS" ""
+    vl_panel_line "  ${C_CRIMSON}[1]${C_PANEL} Revalidate key live with OpenHands"
+    vl_panel_line "  ${C_CRIMSON}[2]${C_PANEL} Replace OpenHands API key"
+    vl_panel_line "  ${C_CRIMSON}[3]${C_PANEL} Set custom API base / X-Org-Id (self-hosted / org)"
+    vl_panel_line "  ${C_CRIMSON}[4]${C_PANEL} Rotate local controller SSH keypair"
+    vl_panel_line "  ${C_CRIMSON}[5]${C_PANEL} Apply VOIDLINK Termux color palette (with backup)"
+    vl_panel_line "  ${C_MUTED}[0]${C_PANEL} Back to dashboard"
+    vl_panel_end
+    vl_read_line "\n  ${C_CRIMSON}${C_BOLD}SECURITY${C_RESET} ${C_MUTED}▸${C_RESET} " choice || return 0
     choice="${choice//[$' \t\r']/}"
-    choice="${choice#0}"
-    : "${choice:=0}"
     case "$choice" in
-      1) vl_auth_revalidate_interactive || true; vl_pause ;;
-      2)
-        if vl_auth_popup ""; then
-          vl_cs_refresh quiet >/dev/null 2>&1 || true
+      0|"") return 0 ;;
+      1)
+        vl_spinner_start "Revalidating OpenHands API key"
+        if vl_auth_validate "${VL_OH_KEY:-}" keep && vl_auth_save "$VL_OH_KEY"; then
+          vl_spinner_stop OK "Key verified live at $VL_VALIDATED_AT."
+        else
+          vl_spinner_stop FAIL "Validation failed (${VL_LAST_HTTP_KIND}): ${VL_LAST_HTTP_ERROR}"
         fi
-        ;;
-      3)
-        printf '\n'
-        vl_auth_permission_help_text
-        printf '\n  Revoke or rotate tokens at: https://github.com/settings/tokens\n'
-        printf '  (Fine-grained: https://github.com/settings/personal-access-tokens)\n'
         vl_pause
         ;;
-      0|"") return 0 ;;
-      *)
-        vl_notify WARN "Invalid auth-settings choice '${choice:0:16}'. Choose 0–3."
-        sleep 1
+      2)
+        if vl_auth_prompt "Enter a replacement OpenHands API key."; then
+          vl_account_reset >/dev/null 2>&1 || true
+          return 0
+        fi
+        vl_pause
         ;;
+      3)
+        local new_base="" new_org=""
+        vl_read_line "  API base [${VOIDLINK_API_BASE}]: " new_base || return 0
+        if [[ -n "$new_base" ]]; then
+          new_base="${new_base%/}"
+          if vl_http_url_allowed "$new_base/x"; then
+            VOIDLINK_API_BASE="$new_base"
+          else
+            vl_notify ERROR "Only https:// (or loopback http://) API bases are allowed."
+          fi
+        fi
+        vl_read_line "  X-Org-Id (blank = personal/default): " new_org || return 0
+        VOIDLINK_ORG_ID="$new_org"
+        VL_ORG_ID="$new_org"
+        if [[ -n "${VL_OH_KEY:-}" ]]; then
+          vl_auth_validate "$VL_OH_KEY" keep && vl_auth_save "$VL_OH_KEY" && vl_notify OK "API endpoint & org saved." || vl_notify ERROR "${VL_LAST_HTTP_ERROR}"
+        fi
+        vl_pause
+        ;;
+      4)
+        if vl_confirm "Generate a new controller SSH keypair? Existing sandboxes re-authorize on next connect." "yes"; then
+          rm -f "$SSH_KEY_PATH" "$SSH_KEY_PATH.pub"
+          if declare -F vl_ensure_controller_key >/dev/null 2>&1 && vl_ensure_controller_key force; then
+            kmode="$(vl_perms "$SSH_KEY_PATH")"
+            vl_notify OK "New controller Ed25519 keypair generated (0600)."
+          fi
+        fi
+        vl_pause
+        ;;
+      5)
+        vl_termux_apply_theme || true
+        vl_pause
+        ;;
+      *) vl_notify WARN "Choose 0-5."; sleep 1 ;;
     esac
   done
 }
 
-# Menu [11] — Disconnect GitHub account.
-vl_auth_disconnect() {
-  if [[ "$VL_AUTH_STATUS" == "none" && ! -f "$TOKEN_FILE" && -z "${VL_TOKEN:-}" ]]; then
-    vl_notify INFO "No GitHub account is currently connected."
-    if vl_confirm "Authenticate with a GitHub PAT now?"; then
-      vl_auth_popup "" || true
-    fi
-    return 0
-  fi
-
+vl_auth_logout() {
   vl_clear
-  vl_panel_begin "DISCONNECT GITHUB ACCOUNT" "LOCAL CREDENTIAL REMOVAL"
-  vl_panel_line "${C_BRIGHT}Account:${C_PANEL} @${VL_USER_LOGIN:-unknown}"
-  vl_panel_line "${C_MUTED}This removes the local token, cached identity, and selected target.${C_PANEL}"
-  vl_panel_line "${C_MUTED}Your Codespaces on GitHub are NOT stopped or deleted.${C_PANEL}"
-  vl_panel_line "${C_WARN}To invalidate the PAT itself, revoke it at github.com/settings/tokens.${C_PANEL}"
+  vl_panel_begin "CLEAR LOCAL CREDENTIALS" "OPENHANDS"
+  vl_panel_line "${C_TEXT}Deletes the saved OpenHands API key, controller SSH keypair,${C_PANEL}"
+  vl_panel_line "${C_TEXT}local state, and ephemeral files on this phone.${C_PANEL}"
+  vl_panel_line "${C_WARN}Your remote OpenHands sandboxes and off-sandbox vault snapshots are NOT deleted.${C_PANEL}"
   vl_panel_end
   printf '\n'
-  if ! vl_confirm "Disconnect @${VL_USER_LOGIN:-this account} from this device?"; then
-    vl_notify INFO "Disconnect cancelled."
-    return 0
-  fi
+  vl_confirm "Clear saved OpenHands key and local controller state?" "yes" || {
+    vl_notify INFO "Cancelled — credentials unchanged."
+    vl_pause
+    return 1
+  }
+  vl_auth_purge_local
+  vl_notify OK "Local OpenHands key and controller state cleared. Remote computer untouched."
+  vl_pause
+  return 0
+}
 
-  rm -f "$TOKEN_FILE" "$AUTH_FILE" 2>/dev/null || true
-  VL_TOKEN=""
-  VL_ACTIVE_TOKEN_SOURCE="none"
+vl_auth_purge_local() {
+  vl_stop_watchdog
+  rm -f "$KEY_FILE" "$AUTH_FILE" "$SSH_KEY_PATH" "$SSH_KEY_PATH.pub" 2>/dev/null || true
+  local f
+  for f in "$VOIDLINK_CRED_DIR/openhands_key.rejected."*; do
+    [[ ! -f "$f" ]] || rm -f -- "$f" 2>/dev/null || true
+  done
+  VL_OH_KEY=""
+  VL_ACTIVE_KEY_SOURCE="none"
   VL_AUTH_STATUS="none"
-  VL_USER_LOGIN="" VL_USER_ID="" VL_USER_NAME=""
-  VL_TOKEN_TYPE="none" VL_TOKEN_EXPIRES="" VL_TOKEN_SCOPES=""
-  VL_CS_ACCESS="unknown" VL_VALIDATED_AT="" VL_AUTH_WARNING=""
+  VL_KEY_ID="" VL_KEY_NAME="" VL_KEY_USER_ID="" VL_KEY_ORG_ID=""
+  VL_VALIDATED_AT=""
   vl_account_reset
-  vl_log INFO "Disconnected GitHub account and removed local credentials"
-  vl_notify OK "Local GitHub credential removed. Codespaces on GitHub were left untouched."
-  printf '\n  [1] Link a GitHub token now   [2] Locked dashboard   [0] Exit\n'
-  local choice=""
-  vl_read_line "  ${C_CRIMSON}CHOICE${C_RESET} ${G_PTR} " choice || return 0
-  case "${choice//[$' \t\r']/}" in
-    1) vl_auth_popup "" || true ;;
-    2) return 0 ;;
-    *) exit 0 ;;
-  esac
 }

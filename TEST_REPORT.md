@@ -1,160 +1,192 @@
-# VOIDLINK v2.1.0 — Verification & Test Report
+# VOIDLINK v3.0.0 — Verification & Test Report
 
 **Test date:** 2026-12-04 (UTC)
-**Version under test:** `2.1.0` (upgraded from `2.0.0` / `main` `23bd9d5`)
-**Final orchestrator result:** `bash tests/run_all.sh --with-live` → **exit `0` — 0 failed suites**
+**Version under test:** `3.0.0` (schema `3`, agent `3.0.0`; branched from `main` `ff33fb069d63acda95f478b7b1a08726aaf2ae7e` / v2.1.0)
+**Branch:** `arena/448aff10-voidlink`
+**Orchestrator result:** `bash tests/run_all.sh` → **exit `0` — 8 suites OK, 0 failed, 1 live suite blocked (`rc=77`)**
+**Dynamic local assertions:** **148 passed / 148 started (100%), 0 failed**
 
-> **Honesty statement:** No physical Android phone, tablet, or Android emulator was available in the execution sandbox. At test time, `@Joshbond123` had **0 Codespaces** on GitHub (`total_count = 0` via both REST and `gh codespace list`), and creating a live Codespace was prohibited by the user's `start_stop_only` constraint. In addition, the sandbox's TLS-intercepting egress proxy injects workspace GitHub credentials on unauthenticated/invalid requests to `api.github.com`, and outbound access to `*.rel.tunnels.api.visualstudio.com` / `ghcr.io` is blocked. Every affected item is reported below as **BLOCKED**, never claimed as verified on real Android hardware or against a live GitHub Codespace VM.
+---
+
+> ## Honesty & environment disclosure
+>
+> 1. **Live OpenHands Cloud is BLOCKED from the Arena execution sandbox — never claimed as passed.**
+>    Outbound network access from this sandbox is restricted, and direct TLS to `https://app.all-hands.dev:443` is reset during handshake (`curl: (35) SSL_ERROR_SYSCALL`). No bypass, proxy trick, or credential injection was attempted or used. `tests/test_live_openhands.sh` detects missing-key and TCP/TLS egress blocks (`curl` exit `6`, `7`, `28`, `35`, `52`, `56`, `60`) and exits **`77` (blocked)**; `tests/run_all.sh` records that as **Skipped/Blocked**, never as a pass.
+> 2. **No OpenHands API key remains in the workspace or `/tmp`.** `/tmp/.voidlink_test_oh_key` and `/tmp/vl_oh_ref/` were never populated with a real key. A temporary dummy key used solely to verify that the live probe reaches the real TLS failure path was securely deleted with `shred -u` immediately afterwards.
+> 3. **No physical Android handset or Android emulator was available** (no `adb`, KVM, Docker, or `proot` on the host). Android/Termux behavior was exercised with a faithful Termux `$HOME`/`$PREFIX` harness (`tests/termux_harness.sh`), a **real kernel `noexec` tmpfs mount** (verifying `./install.sh` → exit `126` and `bash install.sh` → success), CRLF/`0644` shared-storage inputs, `$PREFIX/bin/bash` shebang rewriting, and permission audits.
+> 4. **Cloud lifecycle, Worker ingress, Agent-Server REST, WSS PTY/tunnel, OpenSSH, `sudo`, `restic`, and `VLE1` archives were tested against real local TCP/TLS/PTY/SSH processes**, driven by `tests/mock_openhands_server.py` (stdlib Cloud v1 + v0 + runtime + Worker proxy) and the **actual production `sandbox/vl_agent`**, not mocked shell commands.
 
 ---
 
 ## 1. Results summary
 
-| Stage | Suite / command | Assertions | Passed | Failed | Explicitly blocked | Status |
+| Stage | Suite / command | Checks | Passed | Failed | Blocked | Status |
 |---|---|---:|---:|---:|---:|---|
-| Static analysis | `shellcheck -x -P . -P lib -S style -e SC1090,SC1091 install.sh uninstall.sh bin/voidlink lib/*.sh tests/*.sh .devcontainer/ensure-sshd.sh` (19 shell files, ShellCheck 0.11.0) | — | — | **0 issues** | 0 | **CLEAN** |
-| Unit (no network) | `tests/test_unit.sh` | **98** | **98** | **0** | 0 | **PASS** |
-| Local HTTP integration | `tests/test_api_local.sh` against `tests/mock_github_server.py` over real `127.0.0.1` TCP sockets | **27** | **27** | **0** | 0 | **PASS** |
-| Installer / uninstaller | `tests/test_installer.sh` (Termux `$HOME`/`$PREFIX` layout + real kernel `noexec` tmpfs + CRLF/`0644` shared files) | **7** | **7** | **0** | 0 | **PASS** |
-| Real PTY + real OpenSSH + `dialog` + `scp` + `git` | `tests/test_integration_pty.py` (Scenarios A, B, C: `pexpect` PTYs, real `/usr/sbin/sshd` `StrictModes yes`, compiled `dialog` 1.3-20260721, PNG captures) | **39** | **39** | **0** | 0 | **PASS** |
-| Live GitHub REST + `gh` CLI | `tests/test_live_github.sh` against `https://api.github.com` using authorized Drive PAT (read-only) | **12** | **10** | **0** | **2** | **PASS (2 env/constraint blocks)** |
-| **Total dynamic assertions** | | **183** | **181** | **0** | **2** | |
+| Static — Shell | `shellcheck -x -P . -P lib -S warning -e SC1090,SC1091 install.sh uninstall.sh bin/voidlink lib/*.sh tests/*.sh` (20 shell files, ShellCheck 0.11.0) | — | — | **0 issues** | 0 | **CLEAN** |
+| Static — Python | `python3 -m py_compile sandbox/vl_agent tests/mock_openhands_server.py tests/test_agent_protocol.py tests/test_integration_pty.py tests/term_screenshot.py` | — | — | **0 issues** | 0 | **CLEAN** |
+| Static — Node | `node --check lib/ws_client.js` | — | — | **0 issues** | 0 | **CLEAN** |
+| Unit (no network) | `tests/test_unit.sh` (Units 1–8) | **60** | **60** | **0** | 0 | **PASS** |
+| Agent protocol, binary PTY, WS tunnel, vault & idle | `tests/test_agent_protocol.py` against real `sandbox/vl_agent` + real `sudo` + real `/usr/sbin/sshd` + strict `Content-Length` sink | **36** | **36** | **0** | 0 | **PASS** |
+| Cloud v1 / org / v0 / revocation / watchdog | `tests/test_cloud_local.sh` against `tests/mock_openhands_server.py` (Scenarios A, B, C) | **11** | **11** | **0** | 0 | **PASS** |
+| Installer / uninstaller | `tests/test_installer.sh` (Termux layout, real `noexec` mount, CRLF, `--purge`) | **8** | **8** | **0** | 0 | **PASS** |
+| End-to-end CLI + real PTY TUI + OpenSSH + screenshots | `tests/test_integration_pty.py` (`pexpect` + `pyte`, real `/usr/sbin/sshd` `StrictModes yes`, injected WS drops, 14 PNG captures) | **33** | **33** | **0** | 0 | **PASS** |
+| Live OpenHands Cloud | `tests/test_live_openhands.sh` (read-only key verify + `--status --json --live`; `--with-sandbox` full lifecycle) | — | 0 | 0 | **1 suite (`rc=77`)** | **BLOCKED (egress)** |
+| **Total dynamic local assertions** | | **148** | **148** | **0** | **0 local / 1 live suite** | **ALL LOCAL PASS** |
 
-(v2.0.0 baseline was 153 dynamic assertions / 151 passed + 2 blocked; v2.1.0 adds **30 new assertions** across keypair repair, tunnel gating, stderr classification, devcontainer merge/commit, duplicate prevention, SIGWINCH resize, Ctrl+C/Ctrl+D, background jobs, remote identity, real Git sync, real `scp` transfer, and `sshd_missing` remediation.)
+(v2.1.0 baseline was 183 GitHub/Codespaces assertions; v3.0.0 removes all Codespaces/PAT suites and introduces **148 new OpenHands-specific assertions**, including binary WebSocket framing, `VLE1` encrypt-then-MAC tamper rejection, subshell HTTP status persistence, org `X-Org-Id` propagation, v0 fallback parity, loopback-only SSH idle accounting, true-idle auto-pause, non-mutating status on external delete, explicit-connect `REPLACED_AND_RESTORED` recovery, and OpenSSH `[listener]` proctitle reuse + zero-orphan agent shutdown.)
 
-Every shell suite enforces `(( FAIL == 0 && TOTAL == PASS ))` plus a `_VL_FAILED` latch so a failed inner `assert_eq` cannot be overwritten by a later `t_ok`.
-
----
-
-## 2. Root-cause analysis: `failed to start SSH server`
-
-Upstream `cli/cli` trunk was downloaded and inspected directly (`pkg/cmd/codespace/ssh.go`, `internal/codespaces/rpc/invoker.go:214`, `internal/codespaces/ssh.go`, `internal/codespaces/codespaces.go:25`, `internal/codespaces/api/api.go:539`), along with `devcontainers/features` `src/sshd` (v1.1.0).
-
-### 2.1 Why GitHub reports this even when the Codespace is `Available`
-
-1. `App.SSH` (`pkg/cmd/codespace/ssh.go`) calls `selectSSHKeys` → `GetCodespaceConnection` (opens a Live Share/dev-tunnel to the **VM host agent**) → `rpc.CreateInvoker` → `invoker.StartSSHServerWithOptions`.
-2. `StartRemoteServerAsync(ctx, {UserPublicKey})` asks the **host agent** to start `sshd` **inside the dev container** and install the client public key.
-3. If `response.Result == false`, `gh` returns:
-   `error getting ssh server details: failed to start SSH server: Please check if an SSH server is installed in the container.`
-   and exits **`1` before local `ssh` is ever executed**.
-4. Container-side causes: `openssh-server` not installed (custom/minimal/Alpine image or custom Dockerfile), missing host keys (`ssh-keygen -A`), missing privilege-separation directory (`/run/sshd`), PAM `pam_loginuid.so` failing without systemd/logind, invalid `sshd_config` (`sshd -t` fails), or container `postCreate`/`postStart` still running when the user connects.
-
-### 2.2 Defects in VOIDLINK v2.0.0 that made this worse
-
-| Defect in v2.0.0 | Evidence | v2.1.0 fix |
-|---|---|---|
-| **Premature success banner** | `vl_ssh_exec_raw` printed `Interactive TTY attached.` *before* running `gh`, so exit `1` still looked like an attached TTY. | `vl_ssh_preflight` → `vl_ssh_probe` runs a real `gh codespace ssh -- … -T bash -s` script and requires `VL_PROBE_OK<TAB>user<TAB>host…` from the remote machine **before** `SECURE SHELL UPLINK` is printed. |
-| **Stopped polling at `Available`** | Did not check `pending_operation` or `connection.tunnelProperties` (which `gh` fetches via `?internal=true&refresh=true`). | `vl_cs_wait_tunnel_ready` matches `cli/cli`'s `connectionReady()`. If an endpoint omits `connection` entirely, a short settle (`2s`) leads into the real probe rather than hanging. Tokens are never persisted. |
-| **Non-deterministic key selection** | Relied on `gh` auto-discovery, which can fall back to `ssh -G localhost` half-pairs (`id_*` without `.pub`). | `vl_ssh_ensure_keypair` validates/re-derives `.pub`, quarantines corrupt private keys (`0600`), generates Ed25519 if missing, and passes explicit `-i … -o IdentitiesOnly=yes -o BatchMode=yes`. |
-| **Retries only exit `255`** | `sshd_missing` exits `1`, so post-start container races were never retried and stderr was never captured/classified. | Stderr is tee'd to a `0600` runtime file and classified (`sshd_missing`→90, `tunnel`→91, `auth`→92, `keys`→93, `timeout`→94, `drop`→255, `remote_exit`). Bounded preflight retries (`VOIDLINK_SSHD_RETRIES=4`) handle postStart races; persistent `sshd_missing` opens the repair workflow. |
-| **No container config / repair path** | Repo had no `.devcontainer/` and no remediation UI. | Added official `ghcr.io/devcontainers/features/sshd:1` + idempotent `ensure-sshd.sh` (`sshd -t` gated), pre-creation devcontainer check, and `[1]` re-probe / `[2]` local export / `[3]` Contents-API commit / `[4]` `gh codespace rebuild` + re-probe. |
-| **No explicit TTY / keepalive tuning** | Interactive `gh codespace ssh` lacked explicit `-tt`; keepalive was 30s×3; one-shot commands had no `-T`. | Interactive uses `-tt` (verified live `stty size` SIGWINCH resize), `ServerAliveInterval=15`, `ServerAliveCountMax=4`, `TCPKeepAlive=yes`, `ConnectTimeout=15`; one-shot commands use `-T bash -s`. |
+Every shell suite enforces `(( FAIL == 0 && TOTAL == PASS ))` plus a `_VL_FAILED` latch so a failed inner assertion can never be masked by a subsequent `t_ok`. The Python suites raise immediately on any unmet expectation and print an explicit summary count.
 
 ---
 
-## 3. Additional real bugs caught & fixed during v2.1.0 verification
+## 2. Execution environment
 
-All issues below were found by executing the new/expanded tests and visually inspecting the rendered PNGs, then fixed and re-verified.
+| Component | Version / detail |
+|---|---|
+| Host OS / kernel | Debian 12 (bookworm), Linux `6.1.158+ x86_64` |
+| Bash | GNU bash `5.2.15(1)-release` (`set -u -o pipefail`; no global `-e` in libraries) |
+| Python | `3.11.2` (system + `/tmp/vl_testenv` venv with `pexpect`, `pyte`, `Pillow`, `shellcheck-py` 0.11.0.1) |
+| Node.js (fallback WS client) | `v22.22.3` (built-in global `WebSocket`) |
+| OpenSSH client & server | `OpenSSH_9.2p1 Debian-2+deb12u10` (real `/usr/sbin/sshd` with `StrictModes yes`) |
+| curl / OpenSSL / jq | `curl 7.88.1` · `OpenSSL 3.0.20` · `jq-1.6` |
+| Privilege test capability | Passwordless `sudo -n` available in sandbox (used for real uid-0 `sshd`, root `0600` archive/restore, and `restic` sudo env isolation) |
+| Absent on host (fallbacks exercised) | `dialog`, `gpg`, `adb`, KVM, Docker, `proot` → built-in ANSI cyberpunk TUI path verified; optional `dialog` install behavior verified via harness `pkg` log |
 
-### 3.1 Application bugs
-
-| # | Bug | How it was caught | Fix |
-|---|---|---|---|
-| 1 | **Reconnect started the wrong VM:** `vl_cs_reconnect` pinned `VL_TARGET` to `last_session_codespace`, but `vl_cs_start` called `vl_cs_ensure_selected`, overwriting `VL_TARGET` with `selected_codespace`. The selected VM was reported running while reconnect waited on the still-stopped last-session VM. | PTY Scenario A drop-reconnect (`psychic-space-barnacle-01` vs `upgraded-voidlink-created-01`) | `vl_cs_start [with-tunnel] [EXPLICIT_NAME]` accepts an explicit target and never overwrites it; `vl_cs_ensure_ready_for_ssh`, `vl_ssh_preflight`, and `vl_ssh_with_retry` all pass `"$name"` explicitly. |
-| 2 | **Cold-start false `CONNECTED`:** after a previous process was killed mid-session, `state.json` still showed `CONNECTED` on next launch even though no SSH child existed. | PTY reopen screenshot inspection | `vl_state_init` reconciles `CONNECTED`/`CONNECTING*`/`RECONNECTING*` to `IDLE (previous session closed)` + `ssh_health: UNTESTED`. |
-| 3 | **Duplicate tunnel wait:** `vl_cs_ensure_ready_for_ssh` and `vl_ssh_preflight` both polled `vl_cs_wait_tunnel_ready`. | PTY `[01] Connect` transcript | Tunnel gating now runs once inside `vl_ssh_preflight`. |
-| 4 | **`ShuttingDown` start failure:** calling start while VM was `Stopping`/`ShuttingDown` POSTed `/start` immediately (HTTP `409`). | Code audit against state machine | `vl_cs_start` waits for `Shutdown` first, then POSTs `/start`. |
-| 5 | **`VOIDLINK_LIB_DIR` unbound when libs sourced directly** under `set -u`. | Test-harness direct sourcing | `VL_SSH_LIB_DIR` self-resolves from `${BASH_SOURCE[0]}` when `VOIDLINK_LIB_DIR` is unset. |
-| 6 | **`.devcontainer/` CRLF not normalized by `install.sh`** after copy from shared storage. | Installer suite `cr_files=1` check | `install.sh` strips CR and rewrites shebangs on staged `.devcontainer/*` as well. |
-| 7 | **`8→4/5/6/7` double-back navigation:** finishing Git sync / file copy / diagnostics returned into the Menu 8 loop instead of the dashboard, unlike `8→1/2/3`. | PTY Scenario C navigation check | All Menu 8 sub-actions return consistently to the dashboard when their inner `0`/Back is chosen. |
-| 8 | **Foreground/bold color bleed:** `C_PANEL` set only background (`48;5;233`), so `[01]` crimson-bold bled into grid labels and truncated values inherited border/badge foregrounds. | Visual PNG inspection + pixel RGB histogram | `C_PANEL` is now a single full SGR (`22;38;5;252;48;5;233`) — normal weight + silver fg + charcoal bg; explicit `${C_TEXT}`/`${C_BRIGHT}` on menu labels. |
-| 9 | **Viewport overflow at 100×40, 90×32 cards, 50×24, and 50×16:** full 9-row logo + 4 cards + 19-row grouped list = 45 lines (>40) clipped the logo; 50×16 spacer lines pushed brand off-screen; `REPO … clean` truncated to `cle…`; 50-col banner lines truncated `Opening full TTY (-tt)`. | Visual PNG inspection + unit width tests | Block logo only when `VL_LINES >= 44`; 5-row circuit wallpaper banner at `19..43` rows (and narrow widths); 1-row brand + no spacer blanks below 19 rows (15 rows total at 50×16); grid menu below 46 rows; concise card values & exact `repo_w = VL_W - 10 - ${#git_disp}`; ≤43-char uplink banner lines. |
-
-### 3.2 Test-harness bugs caught & fixed
-
-- **`gh` bridge boolean-flag bug:** `while [[ "$1" == -* ]]; do ssh_flags+=("$1" "$2"); shift 2; done` treated boolean `-tt`/`-T` as value options, swallowing the following `-i`. Replaced with explicit value-option vs boolean-option parsing and `-i` de-duplication.
-- **Drop injection fired on preflight probe:** added `VL_TEST_SSH_DROP_MODE=interactive` so mid-session drop tests verify probe success → interactive drop → re-probe → re-attach (4 real bridge calls).
-- **`sshd` multiple `SetEnv` lines:** consolidated onto a single `SetEnv GITHUB_WORKSPACE=… CODESPACES=true CODESPACE_NAME=… HISTFILE=/dev/null` line so remote env markers are all present and test shells never write to `/home/user/.bash_history`.
-- **Mock transition poll consumed tunnel delay in same request:** incremented initial `_tunnel_delay` by 1 on transition so `tunnel_delay_polls=3` truly requires 3 `?internal=true&refresh=true` polls.
-- **Scenario C PAT sent before `read -s` disabled echo:** caught immediately by the global zero-PAT-leak transcript assertion; test now waits for `GITHUB PAT` prompt first.
-
----
-
-## 4. Coverage by requirement (v2.1.0)
-
-| Requirement | Verified by | Result |
-|---|---|---|
-| **sshd-missing root cause & official `sshd:1` feature** | `.devcontainer/devcontainer.json` + `ensure-sshd.sh` parity check (`cmp`), jq feature check, `VOIDLINK_SSHD_AUTO_INSTALL=0` honest failure, real `/usr/sbin/sshd -t` config validation | **PASS** |
-| **Never claim TTY attached before real remote session** | Unit: preflight rc `90` → `vl_ssh_exec_raw` never called. PTY C1: persistent `sshd_missing` ×3 → zero `Full TTY (-tt) opening` banners; export fix → `REBUILD` → verified probe → shell `POST_REBUILD_SHELL_OK`. PTY C2: transient ×2 → 2 failed probes + 1 OK probe logged *before* interactive `-tt` call. | **PASS** |
-| **Tunnel readiness gating without persisting tokens** | Unit `vl_tunnel_ready_from_json` (complete/incomplete/pending/missing), cache disk check (`tunnel_ready=true`, zero `connectAccessToken`/`managePortsAccessToken`), local HTTP delayed issuance (3 internal polls) & honest timeout rc `3` | **PASS** |
-| **SSH keypair generation / `.pub` repair / corrupt quarantine** | Unit subtests 1–8 + PTY explicit `-i` pass-through | **PASS** |
-| **Interactive remote Linux terminal (`-tt`, resize, Ctrl+C, Ctrl+D, long jobs)** | PTY C2 against real OpenSSH `sshd`: `stty size` `32 90` → `setwinsize(36,100)` → `36 100` → `32 90`; `sleep 30` + `\x03` → `INT_STATUS=130`; detached background job wrote `BG_JOB_FINISHED`; `\x04` → `completed (exit 0)` | **PASS (real loopback OpenSSH via `gh` bridge)** |
-| **Remote identity (`whoami`/`hostname`/`pwd`/`uname -a`/`ls -la`) & local-vs-remote clarity** | PTY interactive + `[8]→[3]`: `CODESPACES=true`, `CODESPACE_NAME=sim-voidlink-remote-vm`, Linux `uname -a`, remote `sshd_marker.txt`; uplink panel explicitly labels `LOCAL Termux` vs `REMOTE user@host` | **PASS** |
-| **Remote file create & retrieve / upload (`gh codespace cp`)** | PTY `[8]→[5]` over real `scp`/SFTP to loopback `sshd`: `VOIDLINK_PERSIST_PROOF_7731` downloaded byte-exact; `TERMUX_TO_CODESPACE_991` uploaded byte-exact | **PASS** |
-| **Git sync (status / commit+push / `--ff-only` pull)** | PTY `[8]→[4]`: remote commit pushed to real bare `remote_origin.git`, verified by cloning into `other_clone`; peer commit pulled via `--ff-only` and verified in remote workspace | **PASS** |
-| **Duplicate prevention & devcontainer pre-check on `[5]`** | Local HTTP: existing repo + cancel → 0 `POST /user/codespaces`. PTY A: duplicate panel shown → continue → Alpine-without-sshd warning → `CREATE` → provisioned & auto-selected | **PASS (simulator; live creation prohibited)** |
-| **Devcontainer fix commit via Contents API** | Local HTTP `PUT /repos/…/contents/…` with existing `sha` merge: preserved `alpine:3.19`, added `sshd:1` + `postStartCommand`, uploaded `ensure-sshd.sh` | **PASS** |
-| **Reconnect to exact existing Codespace + network-drop recovery** | PTY A: `[9]` resumes last-session VM; mid-session `255` drop → re-probe → attempt 2/3 → `AFTER_DROP_RETRY_OK`; stop/start state transitions + offline relaunch keep token & cache | **PASS** |
-| **Local link disconnect (`[8]→[7]`) & account disconnect (`[11]`)** | PTY: `DISCONNECTED (local)` leaves remote VM `Available`; `[11]` deletes token and blocks live ops | **PASS** |
-| **Redesigned wallpaper, cards, navigation, animations & Termux theme** | Unit exact-width checks (panels 40–120, side-by-side 80, banner 89, wide brand 69), Termux `colors.properties` backup+apply (`0600`), 9 regenerated PNGs visually inspected + OLED wallpaper asset | **PASS** |
-| **All v2.0.0 regressions (CRLF, noexec `126`, `curl -q -K -`, `08`/`09` octal, `eval`-free dispatch, 401 quarantine, pagination host guard)** | Unit 98/98, Local API 27/27, Installer 7/7, PTY Scenario A | **PASS** |
-| **Live PAT auth, permissions, expiry, REST↔`gh` agreement, v1→v2 migration, zero leaks** | Live GitHub suite tests 01–08, 10, 12 (`@Joshbond123`, id `173579806`, `total=0`, `gh` count `0`, expiry `2026-12-05 04:27:33 UTC` (final run; earlier run `03:22:51 UTC`)) | **PASS** |
-
----
-
-## 5. Test environment
-
-- **OS / kernel:** Linux x86_64 container sandbox (E2B), Bash 5.x, Python 3.11 venv (`/tmp/voidlink_testenv/venv`).
-- **Tools:** ShellCheck **0.11.0**, `curl`, `jq`, `gh` **2.23.0**, OpenSSH **9.2p1** (`ssh`, `scp`, `ssh-keygen`, real `/usr/sbin/sshd`), `git` **2.39.5**, `gcc`/`make`, passwordless `sudo -n` (real `noexec,nosuid,nodev` tmpfs + throwaway loopback `sshd`).
-- **Compiled from upstream source for testing** (Debian `apt` mirrors unreachable): ThomasDickey `ncurses` (wide) + **`dialog` 1.3-20260721** into `/tmp/voidlink_testenv/local`.
-- **Python test libs:** `pexpect`, `pyte`, `Pillow` (DejaVu Sans Mono regular/bold for PNG rendering).
-- **Android / Termux availability:** **none** — no `adb` device, no `/dev/kvm`, no `qemu`/`emulator`/`docker`/`proot`, and Android/Termux mirrors are unreachable from the sandbox.
-
----
-
-## 6. Explicitly BLOCKED / environment-limited items
-
-### 6.1 Real Android device or genuine Android emulator + Termux — **BLOCKED**
-
-- No Android device (`adb` absent), no `/dev/kvm`, no `qemu`/`emulator`/`docker`/`proot`, and `dl.google.com`, `f-droid.org`, `packages.termux.dev` are blocked by sandbox egress rules.
-- **What ran instead:** `tests/termux_harness.sh` reproduces Termux's `$HOME`/`$PREFIX` layout, `$PREFIX/bin/bash`, `$PREFIX/etc/termux/termux.properties`, `TERMUX_VERSION`, logging `pkg` shim, `gh codespace ssh|cp|rebuild` bridge to a **real OpenSSH `sshd`**, Windows/Drive **CRLF + `0644`** shared-storage files, and a **real kernel `tmpfs` mounted `noexec,nosuid,nodev`**.
-- **Limitation:** not an ARM64 Android runtime, Bionic libc, SELinux context, or real Termux app.
-- **On-device acceptance pass (ARM64 Termux):**
-  1. `termux-setup-storage`; unzip `VOIDLINK-Termux.zip`; run `bash install.sh` (confirm `./install.sh` → `Permission denied` `126`).
-  2. `voidlink --self-check` → `PASS`; enter PAT → `@Joshbond123` `VERIFIED`.
-  3. Select/create an SSH-enabled Codespace (with `sshd:1` + `ensure-sshd.sh` committed & rebuilt if custom image).
-  4. `[1]` Connect → verify preflight probe → run `whoami; hostname; pwd; uname -a; ls -la`; rotate phone / change font size and run `stty size`; test `sleep 30` + `Ctrl+C`; `exit` or `Ctrl+D` back to dashboard.
-  5. `[8]→[5]` upload/download a file; `[8]→[4]` Git status/commit/push/pull on a test branch; switch Wi-Fi ↔ mobile data mid-session and confirm `255` reconnect; `[4]` stop → `[1]` start & reconnect → verify workspace file persisted.
-
-### 6.2 Live GitHub Codespaces start / `gh codespace ssh` / stop — **BLOCKED (2 independent reasons)**
-
-1. **Zero existing Codespaces + no-creation constraint:** live `GET /user/codespaces?per_page=100` and `GH_TOKEN=<Drive PAT> gh codespace list` both returned **0 Codespaces** for `@Joshbond123` on 2026-12-04. Under `start_stop_only`, VOIDLINK did **not** create a live Codespace (avoiding quota/billing). Live start/SSH/stop/restart persistence on GitHub infrastructure therefore **could not be executed** in this session.
-   - Once a Codespace exists on the account (and sandbox tunnel egress is available, or on your phone), `tests/test_live_github.sh` test 11 automatically runs `vl_cs_start plain "$target"` → `vl_ssh_preflight` → remote `whoami; hostname; pwd; uname -a` → restores initial `Shutdown` state when `VOIDLINK_LIVE_TARGET=<name>` is set.
-2. **Codespaces tunnel & GHCR egress blocked:** `global.rel.tunnels.api.visualstudio.com`, `objects.githubusercontent.com`, and `ghcr.io` return `000` from the sandbox. Real `gh codespace ssh` requires the tunnel relay, and pulling `ghcr.io/devcontainers/features/sshd:1` requires GHCR access.
-
-### 6.3 Live GitHub negative `401` test — **BLOCKED by sandbox TLS credential-injection proxy**
-
-- Requests to `https://api.github.com/user` with an invalid PAT (or no auth) return **`HTTP 200` (`@Joshbond123`)** because TLS is terminated by `issuer: O=E2B; CN=E2B Proxy CA`, which injects the workspace's connected GitHub credential.
-- `401`/`403`/`402`/`404`/`409`/`422`/`429`/`5xx` handling, first-run `401` rejection without saving, token quarantine, and LIMITED-mode blocking were verified over real loopback TCP sockets against `mock_github_server.py` and in PTY Scenario A.
-
-### 6.4 Test PAT handling & expiry
-
-- The authorized PAT was stored only at `/tmp/.voidlink_test_pat` (`0600`, outside the repository), read into shell variables/stdin only (`curl -q -K -`, `--auth-stdin`), never passed in argv, never printed, never committed, and ambient `GH_TOKEN`/`GITHUB_TOKEN` were unset during live tests. No credential value appears in any tracked file, log, screenshot, or report; the credential was **not** rotated or replaced.
-- GitHub's final `GitHub-Authentication-Token-Expiration` header reported **`2026-12-05 04:27:33 UTC` (final run; earlier run `03:22:51 UTC`)**. After that timestamp, live tests require a fresh authorized PAT via `VOIDLINK_LIVE_PAT_FILE`.
-- Temporary PAT/probe files and build trees were deleted at cleanup (see final delivery report); zero PAT material exists in git, screenshots, logs, or the release ZIP.
-
----
-
-## 7. Reproduce
+### Running the suites
 
 ```bash
-# Full local + PTY/OpenSSH/dialog stack:
-PATH="/path/to/shellcheck/bin:$PATH" VOIDLINK_TEST_PYTHON=/path/to/python bash tests/run_all.sh
-
-# Include read-only live GitHub checks (PAT file mode 600, outside git):
-VOIDLINK_LIVE_PAT_FILE=/path/to/pat bash tests/run_all.sh --with-live
-
-# Opt-in live start / verified SSH / stop on ONE existing Codespace (never creates or deletes):
-VOIDLINK_LIVE_TARGET=<existing-codespace-name> VOIDLINK_LIVE_PAT_FILE=/path/to/pat \
-  bash tests/test_live_github.sh
+bash tests/run_all.sh                # static + all local suites + live probe (rc=77 live block is non-fatal)
+bash tests/run_all.sh --local-only   # static + all local suites, skip live probe
+VL_TEST_PHASES=1 /tmp/vl_testenv/bin/python tests/test_integration_pty.py   # CLI lifecycle only
+VL_TEST_PHASES=2 /tmp/vl_testenv/bin/python tests/test_integration_pty.py   # interactive PTY TUI + PNGs
 ```
+
+`run_all.sh` discovers a Python with `pexpect` + `pyte` + `PIL` in this order: `$VOIDLINK_TEST_PYTHON` → system `python3` → `/tmp/vl_testenv/bin/python` → `/tmp/voidlink_testenv/venv/bin/python`. Its exit code is non-zero **only** for genuine failures; `77` from the live suite is tallied under `Skipped/Blocked`.
+
+---
+
+## 3. Detailed check inventory (148 local checks)
+
+### 3.1 Unit suite — `tests/test_unit.sh` (60 / 60)
+
+| Unit | Focus | Assertions covered |
+|---|---|---|
+| **1** | Dashboard command normalization & injection defense (**32**) | 30 input-normalization cases: maps `1`..`12`, `0`/`00` → `12`, words (`terminal`, `VAULT`, `kali`, `r`, `?`, `logout`); trims CR/LF/whitespace, bracketed paste (`\E[200~…\E[201~`), bracketed-paste mode toggles, SGR colors, and OSC title sequences; rejects empty input (`rc=2`), out-of-range/negative numbers (`13`, `-1`, `99999`), `1;id`, `$(id)`, `x[$(id)]` (`rc=1`). Plus 2 dispatch guards: associative-subscript injection is never evaluated; out-of-range keys (`0`, `13`, `99`) return `64`. |
+| **2** | Secret hygiene, URL allowlist & numeric/base64 helpers (**6**) | `vl_redact` scrubs OpenHands key, session key, bridge token, vault & AWS secrets; `vl_sanitize_key` trims CR/LF/quotes and rejects short/whitespace-embedded keys; `vl_key_fingerprint` never exposes middle/full key; `vl_http_url_allowed` allows `https`/`wss` + loopback and blocks remote plain `http` & `file://`; octal/overflow/negative uint & duration handling; single-line unwrapped base64 for Basic auth. |
+| **3** | Schema-3 persistence & sanitized telemetry (**4**) | `state.json` written `0600` as schema `3`; `session_api_key`/`token` stripped on merge and defensively via `vl_state_set_str`; telemetry cache strips secrets while preserving metrics/home/`ssh_port` and tracking age/staleness; `vl_telem_mark_stale` never invents live metrics when offline. |
+| **4** | TUI width invariants (**3**) | `vl_meter_bar` clamps `0..100` with exact visible width and handles null/NaN; `vl_pad_text`/`vl_truncate` respect CJK/ANSI visible widths at `20..120` cols; all dashboard cards capture within exact width at `44`, `60`, `80`, `120` cols. |
+| **5** | WS transport detection & lifecycle no-replace guards (**4**) | `vl_ws_transport` prefers `websocat`, accepts `node>=22`, rejects `node<22` or missing; `allow_replacement=0` refuses rotation on `MISSING` and `ERROR` v1 sandboxes and on missing v0 conversations. |
+| **6** | Connected-state invariant (**1**) | `vl_connect_computer` refuses `CONNECTED` when the end-to-end remote probe fails. |
+| **7** | v3 session regressions: runtime auth, `ssh -n`, shell-close & auto-heal (**7**) | `vl_rt_alive` sends `runtime` `X-Session-API-Key`; `vl_ssh_exec` forces `-n` so background subshells never `SIGTTIN`-stop on `/dev/tty`; `vl_current_transport_label` reports full vs degraded honestly; `vl_note_shell_closed` preserves `CONNECTED`/transport/link epoch when bridge is healthy and degrades to `IDLE` when bridge probe fails; dashboard self-heals bridge once and throttles repeats while `VL_LINK_ESTABLISHED=1` + `RUNNING`, and **never** auto-heals/resumes after disconnect or `PAUSED`. |
+| **8** | v0 auth fallback, org `X-Org-Id` & subshell HTTP status persistence (**3**) | `vl_auth_validate` falls back `404 → /api/organizations → /api/user/info` (v0) without losing HTTP status; validate & saved-key load propagate key `org_id` into `VL_ORG_ID` (`X-Org-Id`); `vl_http_save_last_status` / `vl_http_load_last_status` recover `code/kind/error` across `$(...)` subshell capture. |
+
+### 3.2 Agent protocol suite — `tests/test_agent_protocol.py` (36 / 36)
+
+Runs the **real `sandbox/vl_agent`** bound to loopback with a random token file, real OS PTYs (`forkpty`), a strict stdlib HTTP sink that rejects `Transfer-Encoding: chunked`, and real `sudo`.
+
+- **Auth & telemetry (4):** unauthenticated `GET /health` → `401`; WebSocket with bad Basic auth rejected **before** `101` (`HTTP 401`); authenticated `/health` → `ok`, version `3.0.0`; `/telemetry` exposes `workspace_dir`, `home`, capabilities, and **no secrets**.
+- **Binary PTY over WSS (8):** `POST /pty/open` creates session in `workspace_dir`; valid Basic WS upgrade → `101 Switching Protocols`; server frames are pure binary (`opcode 0x2`, never text); NUL (`\x00`), invalid UTF-8, and raw ANSI bytes preserved byte-for-byte; initial size `97×31` applied and cwd lands in `VL_WORKSPACE_DIR`; `POST /pty/resize` updates live winsize to `132×40`; detached PTY survives client disconnect (`exit_code=null`, `clients=0`); reattach with `replay=1` replays output produced while detached.
+- **File transfer (2):** fragmented `PUT /file` reassembles full body and verifies `sha256`; `GET /file` returns byte-exact content and `0600` mode.
+- **`VLE1` HTTPS archive (9):** user-mode archive backup job starts; exits `0` against strict `Content-Length` sink; upload uses exact `Content-Length` (never chunked); wrong passphrase fails non-zero and writes **no** plaintext; single-bit ciphertext flip is rejected by HMAC-SHA256 **before** extraction; valid restore is byte-exact for text and binary files; zero `.vl-arch-*` spool files left in `/dev/shm` or agent state dir; real `sudo` archive backup of root-owned `0600` files exits `0`; real `sudo` restore preserves root-only content and `0600` permissions.
+- **Privileged `restic` isolation (2):** `/vault/start` with `use_sudo` runs `restic` as `uid 0` with env secret sourced via protected fd; leaves **zero** `vault-env-*` files in `state_dir`.
+- **Raw TCP tunnel over WSS (2):** `/ws/tunnel` upgrade → `101`; pipes raw binary TCP bytes bidirectionally.
+- **True-idle & busy/SSH semantics (7):** `/health` & `/telemetry` polls do **not** reset `idle_s`; `POST /exec` resets `idle_s` after real user command; `/busy` mark reflected in telemetry `busy=true` + `busy_reasons`; `/busy` clear removes guard; `ssh_established_count` counts **only** loopback↔loopback `ESTABLISHED` sockets on the managed port (ignores shared-netns non-loopback peers and `TIME_WAIT`); `_sshd_cmdline_is_ours` accepts both real OpenSSH single-string `[listener]` proctitles and plain `argv`; `_sshd_cmdline_is_ours` rejects per-session children (`user [priv]`, `user@pts/0`, `[net]`), foreign configs, and `sshd_config.evil` path-prefix lookalikes.
+- **Managed `sshd` reuse & zero-orphan shutdown (2):** two consecutive `POST /ssh/ensure` calls against real `/usr/sbin/sshd` return the **same** port and **same** listener PID (verified live `[listener]` proctitle in `/proc/<pid>/cmdline`); `SIGTERM` to `vl_agent` stops its managed `sshd` and removes `agent.pid`, leaving **zero** orphaned `sshd` processes after both `test_agent_protocol.py` and the full `run_all.sh` run.
+
+### 3.3 Cloud lifecycle & watchdog suite — `tests/test_cloud_local.sh` (11 / 11)
+
+Runs the installed/CLI controller in isolated `env -i` homes against `tests/mock_openhands_server.py`.
+
+- **Scenario A — Org-scoped Cloud v1 & safety guards (6):**
+  1. Org-scoped v1 key validates via `/api/keys/current` and sends `X-Org-Id` on all Cloud calls.
+  2. Delayed `CloudConversationStartTask` polling persists sandbox identity in `$VOIDLINK_STATE_DIR/state.json` (schema 3).
+  3. `--status --live` observes an **external pause** without resuming or creating sandboxes.
+  4. `resume` wakes the externally paused org sandbox with `RESUMED_OK` and **0 LLM calls**.
+  5. **External `DELETE`** + `--status --live` reports `MISSING` and never silently provisions a billable replacement.
+  6. **Mid-session key revocation (`401`)** fails honestly, never reports `CONNECTED`, and never leaks the raw key into output/state/logs.
+- **Scenario B — Legacy v0 fallback parity (3):**
+  7. v0 fallback authenticates when `/api/keys/current` returns `400`/`404`.
+  8. `v0 connect --json` → `CONNECTED` and remote exec runs inside the sandbox (`web-hosts` `{url: 8000}` → agent-server, other port → Worker).
+  9. v0 `pause → resume` returns **`RESUMED_OK`**, preserves the on-disk marker, and burns **0 LLM tokens**.
+- **Scenario C — True-idle watchdog (2):**
+  10. Watchdog holds off auto-pause beyond the idle threshold while a sandbox busy guard is held.
+  11. Watchdog auto-pauses on the next ticks once the busy guard clears and true idle exceeds the threshold (`final=PAUSED`, aged UI activity via `touch -d`).
+
+### 3.4 Installer / uninstaller suite — `tests/test_installer.sh` (8 / 8)
+
+1. Non-Termux host refused cleanly without `--allow-non-termux` (`rc=1`).
+2. Unknown installer flags rejected with exit `64`.
+3. Real kernel `noexec` mount blocks `./install.sh` with exit `126` (matches Android `/sdcard`).
+4. `bash install.sh` from a CRLF/`0644` shared-storage directory self-heals LF across `.sh` + `.py` + `.js`, applies `0700`/`0600` permissions, rewrites Bash shebangs, and passes `--self-check`.
+5. Installer requests `websocat` + optional `dialog` via `pkg` when absent; **zero** `gh` or devcontainer dependencies.
+6. `voidlink --self-check --json` reports `provider=openhands`, bundled `vl_agent` present, `gh` not required.
+7. `uninstall --yes` removes app + global launcher while preserving OpenHands credentials/state.
+8. Custom-dir install + `uninstall --yes --purge` removes app, launcher, credentials, and state without touching remote sandboxes.
+
+### 3.5 End-to-end CLI + interactive PTY TUI suite — `tests/test_integration_pty.py` (33 / 33)
+
+- **Phase 1 — Non-interactive CLI lifecycle (20):** invalid key rejected by `/api/keys/current` (`401`) and not saved · valid key verified live & saved `0600` in `0700` dir · `connect --json` → `CONNECTED` via `ssh-over-ws + pty-ws` (`PROVISIONED_NEW`) · `state.json` schema 3 contains **no** `session_api_key`/token material · connecting & probing burned **zero LLM tokens** (`initial_message=null`) · `exec` runs in sandbox workspace & creates files remotely only · `exec` propagates remote non-zero exit code (`7`) · `push`/`pull` (real `scp` over WS `ProxyCommand`) is byte-exact · agent-server `/alive` does **not** reset `1200s` platform idle timer (upstream 1.66.0 semantics) · VOIDLINK exec/keepalive **does** reset platform idle timer · Worker ingress outage degrades honestly to agent-server and still probes before `CONNECTED` · remote exec succeeds via agent-server fallback while Worker is down · bridge automatically heals back to `ssh-over-ws + pty-ws` when ingress recovers · `pause` **refuses (`rc=75`)** while an interactive WS PTY client is attached · `pause` succeeds once clients are gone → Cloud `PAUSED` · `resume` wakes computer (`RESUMED_OK`) with disk marker intact · `backup` uploads encrypted off-sandbox archive (exit `0`, `Content-Length` `PUT`) · `replace` provisions a fresh sandbox, pauses the old one, and auto-restores the vault · external sandbox deletion is detected & replaced + auto-restored on next connect · `--disconnect --yes` purges local key & vault secret while leaving the remote computer untouched.
+- **Phase 2 — Real PTY TUI, resize, detach/reattach & screenshots (13):** `install.sh` from shared storage (CRLF/`0644`) installs launcher in Termux harness · first launch prompts for OpenHands key before any sandbox is created · first launch auto-verifies key, connects sandbox & renders dashboard · OpenHands key is **never echoed** to screen/transcript (global leak scan across entire transcript) · interactive SSH over WSS executes remote command with real uid · PTY auto-reconnects after injected ingress WS reset while remote loop keeps running · `Ctrl-]` detaches locally while remote `main` PTY stays alive (`clients:0`) · live diagnostics `[10]` report `PASS` for all 6 probes (`API KEY`, `CLOUD VM`, `AGENT-SRV`, `BRIDGE`, `EXEC PROBE`, `SSH PROBE`) · help `[?]` lists shortcuts `1–12`, lifecycle & vault guidance · dashboard rejects `$(reboot)` injection with clean error and stays responsive · `80×24` dashboard renders without bash errors · `48×20` soft-keyboard HUD fits width with intact borders · entire interactive session completes with **zero bash/runtime errors** (all 14 submenu/hub/resize PNGs captured along the way).
+
+---
+
+## 4. Screenshot manifest (all regenerated on v3.0.0 & visually inspected)
+
+Captured by `pyte` → Pillow (`tests/term_screenshot.py`) from real `pexpect` PTY sessions (`TERM=xterm-256color`, `LC_ALL=C.UTF-8`).
+
+| File | Terminal grid | Screen verified |
+|---|---|---|
+| `docs/screenshots/01_first_launch_key_prompt.png` | 100×38 | Hidden OpenHands key prompt on first launch |
+| `docs/screenshots/02_dashboard_100x38.png` | 100×38 | Connected main dashboard (cards, meters, shortcuts `1–12`) |
+| `docs/screenshots/03_remote_exec.png` | 100×38 | Remote command execution output & exit status |
+| `docs/screenshots/04_terminal_menu.png` | 100×38 | Terminal & files hub (`SSH TUNNEL READY`, `PTY BRIDGE`, honest `USER-ONLY`/`ROOT MODE`) |
+| `docs/screenshots/05_ssh_session.png` | 100×38 | Live OpenSSH-over-WSS interactive session |
+| `docs/screenshots/06_pty_reconnect.png` | 100×38 | Reattachable PTY after injected WS drop (scrollback + running job intact) |
+| `docs/screenshots/07_detached_sessions.png` | 100×38 | Live/detached remote PTY session list |
+| `docs/screenshots/08_diagnostics.png` | 100×38 | Six live probes + phone storage footprint |
+| `docs/screenshots/09_computer_ops.png` | 100×38 | OS, uid, init, `CAP_SYS_ADMIN`/`CHROOT`, Kali status & ops menu |
+| `docs/screenshots/10_lifecycle.png` | 100×38 | Auto-pause toggle, 2h threshold, watchdog PID, active guards (`WS clients / SSH / busy`) |
+| `docs/screenshots/11_vault.png` | 100×38 | Encrypted off-sandbox vault status & controls |
+| `docs/screenshots/12_help.png` | 100×38 | Shortcut & lifecycle/vault help panel |
+| `docs/screenshots/13_dashboard_80x24.png` | 80×24 | Compact landscape / keyboard-open dashboard |
+| `docs/screenshots/14_dashboard_48x20_compact.png` | 48×20 | Narrow portrait soft-keyboard HUD (no horizontal border clipping) |
+
+---
+
+## 5. Defects found & fixed during v3.0.0 verification
+
+All defects below were caught by executing the new tests, inspecting logs/transcripts/PNGs, or tracing upstream OpenHands semantics — then fixed and re-verified.
+
+| # | Defect / root cause | How it was caught | Fix |
+|---|---|---|---|
+| 1 | **Subshell HTTP-status loss (critical):** `body="$(vl_cloud_get …)"` executed `vl_http_request` in a command-substitution subshell, so `VL_LAST_HTTP_CODE/KIND/ERROR` never reached the parent shell. Failures surfaced as blank `kind=[none] err=[]`, `401`/`403`/`404` classification was lost, and the v0 auth fallback was skipped. | Sourced diagnostic during `test_cloud_local.sh` Scenario A/B debugging (`kind=[none] err=[]` on a real `404`/auth probe) | Split `lib/http.sh` into `_vl_http_request_impl` + `vl_http_request` wrapper that saves sanitized `code\tkind\terror[:240]` atomically (`0600` tmp + `mv`) to `$VL_RUNTIME_DIR/http_last`; added `vl_http_load_last_status` on every subshell error path (`cloud.sh`, `lifecycle.sh`, `transport.sh`, `dispatch.sh`); rewrote `vl_auth_validate` to call `vl_http_request` **directly in-shell** and read `$VL_HTTP_BODY_FILE`. Covered by Unit 8. |
+| 2 | **Org-scoped keys never sent `X-Org-Id`:** `VL_ORG_ID` was only populated from `VOIDLINK_ORG_ID`, ignoring the key's own `org_id` returned by `/api/keys/current`, causing `403 org_required` on Cloud calls. | Mock `org_required=1` Scenario A | `vl_auth_validate`, `vl_auth_load_saved`, and env-key early return now set `VL_ORG_ID` from `VOIDLINK_ORG_ID` if set, else non-null `VL_KEY_ORG_ID`. Mock `/api/keys/current` exempted from org check (it *is* the discovery call) and defaults `id`/`user_id`. |
+| 3 | **v0 resume reported `PROVISIONED_NEW` instead of `RESUMED_OK`:** `/start` on a `PAUSED` v0 conversation did not record resumption intent. | `test_cloud_local.sh` Scenario B | `vl_v0_ensure_running` merges `{recovery_status:"RESUMING", last_resume_at}` before `/start` when `PAUSED`; asserted `b_rec == "RESUMED_OK"`. |
+| 4 | **Watchdog never auto-paused (three compounding bugs in `vl_agent`):** (a) `_authorize()` reset activity on every 30s `/telemetry`/`/health` poll; (b) `ssh_established_count()` counted shared-netns non-loopback `socat` sockets (`169.254.0.21:2222`); (c) `ensure_sshd` adopted any banner on port `2222`, including an orphaned `sshd` lacking our authorized key. | `test_cloud_local.sh` Scenario C stuck `RUNNING`; `/tmp/vl_wd_debug.sh` + `/proc/net/tcp` inspection | `_authorize()` no longer touches idle; only explicit user work and PTY output with attached clients touch idle; `ssh_established_count()` requires loopback↔loopback `ESTABLISHED` on the managed port; `ensure_sshd` verifies `/proc/<pid>/cmdline` before reuse (proctitle parsing completed in **#12**) and prefers `22022..22121` before `2222`. Scenario C now reaches `final=PAUSED`. |
+| 5 | **`vl_rt_alive` used wrong credential:** authenticated `/alive` with bridge Basic auth instead of the runtime `X-Session-API-Key`. | Agent-server probe failure audit | `vl_rt_alive` (`lib/transport.sh:99`) uses `runtime` auth; regression-locked in unit tests. |
+| 6 | **Background non-interactive `ssh` / `scp` TTY stops & hangs:** `ssh` inside `$(...)` read from `/dev/tty`/`stdin` and could `SIGTTIN`-stop or consume caller input. | Unit & PTY background probe hangs | `vl_ssh_exec` forces `ssh -n`; `vl_scp_transfer` redirects `</dev/null`. |
+| 7 | **Shell close / PTY open clobbered uplink state & flashed `SSH PROBE UNAVAILABLE`:** closing a subshell reset `CONNECTED` transport/link epoch, and dashboard refreshes raced cold bridge/SSH probes. | PTY transcript & screenshot inspection | `vl_note_shell_closed` merges state guarded by a live bridge probe; added `VL_LINK_ESTABLISHED` intent latch (cleared on pause/disconnect/account reset); dashboard throttles bridge self-heal (`≥15s`) and SSH heal (`≥30s`) only when link is established + `RUNNING` + idle of child/vault ops; 1-retry cold probe. |
+| 8 | **Platform ~20-min idle reaper not reset by health probes:** upstream agent-server `/alive`, `/health`, `/ready` do not count as activity. | Upstream semantics check + mock `runtime_idle_timeout_seconds=1200` test | Active links send real zero-LLM keepalive work (zero-UUID `/api/bash/bash_commands/<zero-uuid>/stop`, `execute_bash_command`, or `/api/file/*`). Verified that `/alive` leaves the timer untouched while VOIDLINK keepalive resets it. |
+| 9 | **Strict WebDAV / S3 presigned `PUT` failures:** streaming `tar | openssl | curl` used `Transfer-Encoding: chunked` (rejected by S3 presigned URLs) and could deadlock on `Expect: 100-continue` with naive sinks. | Strict `Content-Length` test sink in `test_agent_protocol.py` | Spool ciphertext to `/dev/shm/.vl-arch-*` (`0600`, EXIT/INT/TERM/HUP trap cleanup, fallback to `0700` state dir) then `curl -T` with exact `Content-Length`; `VLE1` EtM (AES-256-CBC PBKDF2 600k + HMAC-SHA256 PBKDF2 200k) verified before extraction; `F_DUPFD >= 20` before `dup2` so secret fds are never clobbered. |
+| 10 | **PTY/TUI harness & rendering defects:** `read -p` `\n` interpretation in `vl_read_line`; `PIPESTATUS` clobbered by `|| true`; `printf -v` dynamic scoping collisions (prefixed `_vl_*`); `--json` polluted by spinner output (fixed via `VOIDLINK_JSON_STDOUT=1`); `Range: bytes=0-0` download size probe; OpenSSH `StrictModes` ancestor directory permissions on sandbox home; non-root remote home resolution (`vl_remote_home`); `bash -l -c 'cd …; exec "$0" -i'` login shell cwd; border truncation at `cols-1`. | ShellCheck, unit width checks, PTY Phase 1/2 runs & PNG visual review | All corrected in `lib/ui.sh`, `lib/transport.sh`, `lib/dispatch.sh`, `bin/voidlink`, `sandbox/vl_agent`; locked by 60 unit + 33 PTY checks. |
+| 11 | **Stale "Cloud Secrets vault" user-facing copy** in `vl_auth_logout` (Cloud Secrets are write-only externally and are not a restore vault). | Pre-docs grep audit | Updated to "off-sandbox vault snapshots" in `lib/auth.sh` and generic "credentials, commands" in `lib/http.sh` comment. |
+| 12 | **OpenSSH proctitle broke managed-`sshd` reuse & leaked 39 daemons; agent restart race:** OpenSSH overwrites its entire `argv` block with a single proctitle (`b'sshd: /usr/sbin/sshd -f <cfg> [listener] 0 of 10-100 startups\x00'`), so `basename(cmdline[0]) in ("sshd","sshd-session") and cfg in cmdline` was **always False**. Every `/ssh/ensure` call spawned a new `sshd` on the next port (climbing `22022 → 22061`), `vl_agent` exit left `sshd` + vault jobs running, and `vl_bridge_bootstrap` waited only `0.3s` after `kill` before testing port availability. | Pre-commit `ps` process audit found 39 orphaned listeners; `/proc/125513/cmdline` byte dump confirmed single-string proctitle; screenshot `04` showed `port 22061` | Added `_sshd_cmdline_is_ours` (whitespace-bounded `-f <cfg>` + `[listener]` proctitle match or exact argv match; rejects session children & `sshd_config.evil`), `pid_runs_our_sshd`, and `stop_managed_sshd` (direct SIGTERM, `sudo -n kill` fallback **only after** cmdline verification) called in `main()` `finally:` along with `VaultJob.cancel()` and `agent.pid` unlink; `vl_bridge_bootstrap` now polls up to 4s for old agent PIDs to exit before rebinding. 4 new checks in `test_agent_protocol.py`; full `run_all.sh` leaves **0** leftover `sshd`/`vl_agent`/watchdog processes and a stable SSH port across TUI navigation. |
+
+---
+
+## 6. Explicitly blocked items & live reproduction
+
+| Item | Status | Reason | How to verify on an unrestricted host |
+|---|---|---|---|
+| Live OpenHands Cloud key verification (`/api/keys/current`, org discovery) | **BLOCKED (`rc=77`)** | Arena egress blocks `app.all-hands.dev:443` (`curl: (35) SSL_ERROR_SYSCALL`); no real OpenHands key available in sandbox. | `VOIDLINK_LIVE_OH_KEY_FILE=/path/to/0600-key bash tests/test_live_openhands.sh` (or pipe key on stdin). Runs in an isolated `env -i` HOME, verifies key live, runs `--status --json --live`, and scans all output/`state.json`/logs for raw-key leakage. |
+| Live OpenHands Cloud sandbox create → exec → pause → resume → persistence marker | **BLOCKED (`rc=77`)** | Same egress block; creating real billable Cloud VMs from this sandbox is impossible. | `VOIDLINK_LIVE_OH_KEY_FILE=/path/to/0600-key bash tests/test_live_openhands.sh --with-sandbox`. Registers an `EXIT` trap for best-effort `pause --force` so no VM is left running on failure. |
+| Physical Android handset / emulator | **NOT AVAILABLE** | No `adb`/KVM in build container. | Extract `VOIDLINK-Termux.zip` on device, run `bash install.sh`, `voidlink --self-check --json`, and `[10]` live diagnostics. |
+
+**`tests/test_live_openhands.sh` exit-code contract:**
+- `0` — all requested live checks passed.
+- `77` — blocked by environment (missing key file/stdin, or TCP/TLS egress failure: `curl` `6|7|28|35|52|56|60`). Never counted as a pass.
+- `1+` — genuine failure (HTTP `401`/`403`, unexpected status, leaked key, mismatching persistence marker, non-zero exec).
+
+Verified behaviors in this sandbox:
+- No key present → `LIVE OPENHANDS SUMMARY: BLOCKED BY ENVIRONMENT (exit 77)` → overall `run_all.sh` exit `0`.
+- Temporary dummy key against real `https://app.all-hands.dev` → reached network probe → `curl rc=35 SSL_ERROR_SYSCALL` → exit `77` (honestly reported as blocked, not auth failure or pass) → dummy key immediately `shred -u`'d.

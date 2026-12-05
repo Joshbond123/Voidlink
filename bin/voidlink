@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# VOIDLINK — GitHub Codespaces remote operations terminal for Android Termux.
+# VOIDLINK v3 — OpenHands sandbox computer remote controller for Android Termux.
 # Entry point. install.sh rewrites this shebang to #!$PREFIX/bin/bash on Termux
 # because Android does not provide /usr/bin/env.
 
@@ -8,8 +8,6 @@ case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
   *[Uu][Tt][Ff]* ) : ;;
   *) { export LC_ALL=C.UTF-8; } 2>/dev/null || true ;;
 esac
-# If Bash cannot count multibyte characters in this locale, use ASCII borders
-# rather than risk misaligned panels on older/minimal Android environments.
 _vl_utf8_probe="é"
 if (( ${#_vl_utf8_probe} != 1 )); then
   VOIDLINK_ASCII=1
@@ -28,7 +26,9 @@ vl_resolve_self() {
 }
 
 VOIDLINK_APP_DIR="${VOIDLINK_APP_DIR:-$(vl_resolve_self)}"
+VOIDLINK_ROOT_DIR="$VOIDLINK_APP_DIR"
 VOIDLINK_LIB_DIR="${VOIDLINK_LIB_DIR:-$VOIDLINK_APP_DIR/lib}"
+export VOIDLINK_APP_DIR VOIDLINK_ROOT_DIR VOIDLINK_LIB_DIR
 
 if [[ ! -f "$VOIDLINK_LIB_DIR/core.sh" ]]; then
   printf 'VOIDLINK: cannot locate library directory at %s\nReinstall with: bash install.sh\n' "$VOIDLINK_LIB_DIR" >&2
@@ -39,94 +39,126 @@ fi
 source "$VOIDLINK_LIB_DIR/core.sh"
 # shellcheck source=lib/ui.sh
 source "$VOIDLINK_LIB_DIR/ui.sh"
-# shellcheck source=lib/api.sh
-source "$VOIDLINK_LIB_DIR/api.sh"
 # shellcheck source=lib/persist.sh
 source "$VOIDLINK_LIB_DIR/persist.sh"
+# shellcheck source=lib/http.sh
+source "$VOIDLINK_LIB_DIR/http.sh"
 # shellcheck source=lib/auth.sh
 source "$VOIDLINK_LIB_DIR/auth.sh"
-# shellcheck source=lib/ssh.sh
-source "$VOIDLINK_LIB_DIR/ssh.sh"
-# shellcheck source=lib/controller.sh
-source "$VOIDLINK_LIB_DIR/controller.sh"
+# shellcheck source=lib/cloud.sh
+source "$VOIDLINK_LIB_DIR/cloud.sh"
+# shellcheck source=lib/transport.sh
+source "$VOIDLINK_LIB_DIR/transport.sh"
+# shellcheck source=lib/vault.sh
+source "$VOIDLINK_LIB_DIR/vault.sh"
+# shellcheck source=lib/provision.sh
+source "$VOIDLINK_LIB_DIR/provision.sh"
+# shellcheck source=lib/lifecycle.sh
+source "$VOIDLINK_LIB_DIR/lifecycle.sh"
 # shellcheck source=lib/dispatch.sh
 source "$VOIDLINK_LIB_DIR/dispatch.sh"
 
 vl_usage() {
   cat <<EOF
-VOIDLINK v${VOIDLINK_VERSION} — GitHub Codespaces controller for Android Termux
+VOIDLINK v${VOIDLINK_VERSION} — OpenHands sandbox computer controller for Android Termux
+GitHub Codespaces has been completely removed. Termux is ONLY a lightweight remote
+controller: all commands, packages, files and workloads execute in OpenHands.
 
 USAGE
-  voidlink                     Launch interactive cyberpunk dashboard
-  voidlink --self-check        Verify environment, dependencies & permissions
-  voidlink --status [--json]   Print current local auth/target/connection state
-  voidlink --status --live     Query GitHub API live (read-only) and print state
-  voidlink --auth-stdin        Read PAT from stdin, validate with GitHub, save (0600)
-  voidlink --disconnect --yes  Remove locally stored PAT & cached account state
-  voidlink --version           Print version
+  voidlink                          Interactive cyberpunk dashboard (first launch:
+                                    prompts OpenHands key, verifies live, saves 0600,
+                                    connects automatically)
+  voidlink connect [--json]         Discover/resume sandbox, verify live round-trip
+  voidlink terminal [--root]        Interactive remote shell (SSH over WSS or PTY WSS)
+  voidlink terminal --pty [--root]  Force reattachable WebSocket PTY
+  voidlink exec [--root] [-t SEC] [--cwd DIR] -- <cmd...>
+                                    Run a command inside the sandbox; returns its exit code
+  voidlink sftp                     Interactive SFTP file manager (no local cache)
+  voidlink push <local> <remote>    Upload a file to the sandbox (scp / streaming PUT)
+  voidlink pull <remote> <local>    Explicitly export one file from sandbox to phone
+  voidlink pause [--force]          Pause computer (refuses if work/sessions active unless --force)
+  voidlink resume                   Wake paused computer & verify live
+  voidlink backup                   Encrypted off-sandbox snapshot (restic / HTTPS archive)
+  voidlink restore [snapshot]       Restore off-sandbox snapshot into current sandbox
+  voidlink replace [--yes]          Provision fresh sandbox & restore latest snapshot
+  voidlink kali                     Install/enter Kali Linux rootfs inside the sandbox
+  voidlink vault | lifecycle | ops | doctor | auth
+                                    Open focused TUI hub / live diagnostics
+  voidlink --status [--json] [--live]
+  voidlink --self-check [--json]    Verify Termux deps, WS transport & 0600/0700 perms
+  voidlink --auth-stdin             Read OpenHands API key on stdin, verify live, save 0600
+  voidlink --disconnect --yes       Delete local key/state only (remote computer untouched)
+  voidlink --version | --help
 
 UI FLAGS
-  --no-color                   Disable ANSI colors
-  --ascii                      Use ASCII borders instead of Unicode
-  --no-dialog                  Force built-in TUI instead of ncurses dialog popups
+  --no-color     Disable ANSI colors        --ascii      ASCII borders
+  --no-dialog    Force built-in TUI         --yes / -y   Confirm non-interactive actions
 
 ENVIRONMENT (advanced / automation)
-  VOIDLINK_HOME                Config directory (default: ~/.config/voidlink)
-  VOIDLINK_STATE_DIR           State directory (default: ~/.local/state/voidlink)
-  VOIDLINK_PAT                 Supply PAT via env without saving to disk by default
-  VOIDLINK_NO_PAUSE=1          Skip "Press Enter" pauses (automation)
-  VOIDLINK_ANIM=0              Disable background spinner animation
+  OPENHANDS_API_KEY / VOIDLINK_OH_KEY   Key override (not saved unless VOIDLINK_SAVE_ENV_KEY=1)
+  VOIDLINK_API_BASE                     Default https://app.all-hands.dev
+  VOIDLINK_ORG_ID                       Optional X-Org-Id for org-scoped keys
+  VOIDLINK_HOME / VOIDLINK_STATE_DIR    Config / state paths (0700 dirs, 0600 files)
+  VOIDLINK_NO_PAUSE=1  VOIDLINK_ANIM=0  VOIDLINK_AUTO_REFRESH=0
 EOF
 }
 
 vl_self_check() {
-  local ok=1 out_json="${1:-0}"
-  local dep_curl=0 dep_jq=0 dep_gh=0 dep_ssh=0 dep_keygen=0 dep_dialog=0 termux=0 gh_ssh=0
+  local out_json="${1:-0}" ok=1
+  local dep_curl=0 dep_jq=0 dep_ssh=0 dep_keygen=0 dep_b64=0 dep_tar=0 dep_dialog=0 termux=0
+  local ws_kind="" ws_ok=0 key_mode="none" cred_mode="none" ssh_mode="none" agent_present=0
   vl_have curl && dep_curl=1 || ok=0
   vl_have jq && dep_jq=1 || ok=0
-  vl_have gh && dep_gh=1 || ok=0
   vl_have ssh && dep_ssh=1 || ok=0
   vl_have ssh-keygen && dep_keygen=1 || ok=0
+  vl_have base64 && dep_b64=1 || ok=0
+  vl_have tar && dep_tar=1 || ok=0
   vl_have dialog && dep_dialog=1
   vl_is_termux && termux=1
-  if (( dep_gh )) && gh codespace ssh --help >/dev/null 2>&1; then gh_ssh=1; else ok=0; fi
+  if ws_kind="$(vl_ws_transport 2>/dev/null)"; then ws_ok=1; else ok=0; fi
   (( BASH_VERSINFO[0] >= 4 )) || ok=0
+  [[ -f "$VOIDLINK_APP_DIR/sandbox/vl_agent" ]] && agent_present=1 || ok=0
+  [[ -f "$VOIDLINK_LIB_DIR/ws_client.js" ]] || { [[ "$ws_kind" == "websocat" ]] || ok=0; }
 
-  local tok_mode="none" cred_mode="none"
-  [[ -e "$TOKEN_FILE" ]] && tok_mode="$(vl_perms "$TOKEN_FILE")"
+  [[ -e "$KEY_FILE" ]] && key_mode="$(vl_perms "$KEY_FILE")"
   [[ -d "$VOIDLINK_CRED_DIR" ]] && cred_mode="$(vl_perms "$VOIDLINK_CRED_DIR")"
-  if [[ "$tok_mode" != "none" && "$tok_mode" != "600" ]]; then ok=0; fi
+  [[ -e "$SSH_KEY_PATH" ]] && ssh_mode="$(vl_perms "$SSH_KEY_PATH")"
+  if [[ "$key_mode" != "none" && "$key_mode" != "600" ]]; then ok=0; fi
+  if [[ "$cred_mode" != "none" && "$cred_mode" != "700" ]]; then ok=0; fi
+  if [[ "$ssh_mode" != "none" && "$ssh_mode" != "600" ]]; then ok=0; fi
 
   if [[ "$out_json" == "1" ]]; then
     jq -nc \
-      --arg version "$VOIDLINK_VERSION" \
-      --arg app_dir "$VOIDLINK_APP_DIR" \
-      --arg prefix "${PREFIX:-}" \
+      --arg version "$VOIDLINK_VERSION" --arg provider "openhands" \
+      --arg app_dir "$VOIDLINK_APP_DIR" --arg api_base "$VOIDLINK_API_BASE" \
+      --arg ws "$ws_kind" --arg key_mode "$key_mode" --arg cred_mode "$cred_mode" --arg ssh_mode "$ssh_mode" \
       --argjson ok "$ok" --argjson termux "$termux" \
-      --argjson curl "$dep_curl" --argjson jq "$dep_jq" --argjson gh "$dep_gh" \
-      --argjson ssh "$dep_ssh" --argjson keygen "$dep_keygen" \
-      --argjson dialog "$dep_dialog" --argjson gh_codespace_ssh "$gh_ssh" \
-      --arg token_mode "$tok_mode" --arg cred_dir_mode "$cred_mode" \
-      '{ok: ($ok == 1), version: $version, app_dir: $app_dir, prefix: $prefix,
-        termux_detected: ($termux == 1),
-        dependencies: {curl: ($curl==1), jq: ($jq==1), gh: ($gh==1), openssh: ($ssh==1 and $keygen==1),
-                       dialog_optional: ($dialog==1), gh_codespace_ssh: ($gh_codespace_ssh==1)},
-        permissions: {token_mode: $token_mode, cred_dir_mode: $cred_dir_mode}}'
+      --argjson curl "$dep_curl" --argjson jq "$dep_jq" --argjson ssh "$dep_ssh" \
+      --argjson keygen "$dep_keygen" --argjson b64 "$dep_b64" --argjson tar "$dep_tar" \
+      --argjson dialog "$dep_dialog" --argjson ws_ok "$ws_ok" --argjson agent "$agent_present" \
+      '{ok: ($ok==1), version:$version, provider:$provider, app_dir:$app_dir, api_base:$api_base,
+        termux_detected: ($termux==1),
+        dependencies: {curl:($curl==1), jq:($jq==1), openssh:($ssh==1 and $keygen==1),
+                       base64:($b64==1), tar:($tar==1), websocket:($ws_ok==1), dialog_optional:($dialog==1)},
+        ws_transport: $ws, in_sandbox_agent_bundled: ($agent==1), github_cli_required: false,
+        permissions: {openhands_key_mode:$key_mode, cred_dir_mode:$cred_mode, ssh_key_mode:$ssh_mode}}'
   else
-    printf 'VOIDLINK self-check v%s\n' "$VOIDLINK_VERSION"
-    printf '  App dir          : %s\n' "$VOIDLINK_APP_DIR"
-    printf '  Termux detected  : %s (PREFIX=%s)\n' "$termux" "${PREFIX:-unset}"
-    printf '  curl / jq / gh   : %s / %s / %s\n' "$dep_curl" "$dep_jq" "$dep_gh"
-    printf '  openssh client   : %s\n' "$dep_ssh"
-    printf '  gh codespace ssh : %s\n' "$gh_ssh"
-    printf '  dialog (optional): %s (built-in TUI fallback always available)\n' "$dep_dialog"
-    printf '  cred dir / token : %s / %s\n' "$cred_mode" "$tok_mode"
+    printf 'VOIDLINK self-check v%s (provider: OpenHands)\n' "$VOIDLINK_VERSION"
+    printf '  App dir           : %s\n' "$VOIDLINK_APP_DIR"
+    printf '  API base          : %s\n' "$VOIDLINK_API_BASE"
+    printf '  Termux detected   : %s\n' "$termux"
+    printf '  curl/jq/ssh/tar   : %s/%s/%s/%s\n' "$dep_curl" "$dep_jq" "$dep_ssh" "$dep_tar"
+    printf '  WebSocket client  : %s\n' "${ws_kind:-MISSING (pkg install websocat or nodejs-lts>=22)}"
+    printf '  Bundled vl_agent  : %s (pure Python stdlib, installed remotely)\n' "$agent_present"
+    printf '  GitHub CLI (gh)   : NOT REQUIRED / NOT USED\n'
+    printf '  dialog (optional) : %s\n' "$dep_dialog"
+    printf '  cred dir / key    : %s / %s (ssh key: %s)\n' "$cred_mode" "$key_mode" "$ssh_mode"
   fi
   if (( ok == 1 )); then
-    [[ "$out_json" == "1" ]] || printf '  STATUS           : PASS\n'
+    [[ "$out_json" == "1" ]] || printf '  STATUS            : PASS\n'
     return 0
   fi
-  [[ "$out_json" == "1" ]] || printf '  STATUS           : FAIL\n' >&2
+  [[ "$out_json" == "1" ]] || printf '  STATUS            : FAIL\n' >&2
   return 1
 }
 
@@ -138,51 +170,66 @@ vl_status_report() {
       --live) live=1 ;;
     esac
   done
-  vl_auth_load_meta || true
-  if (( live )); then
-    if vl_auth_load_token; then
-      vl_auth_validate "$VL_TOKEN" >/dev/null 2>&1 || true
-      vl_cs_refresh quiet || true
-    fi
+  if (( live )) && [[ -n "${VL_OH_KEY:-}" ]]; then
+    vl_dashboard_refresh_live 0
   fi
-  local sel conn total running stopped ssh_health
-  sel="$(vl_state_get selected_codespace "")"
-  conn="$(vl_state_get connection_status "IDLE")"
-  ssh_health="$(vl_state_get ssh_health "UNTESTED")"
-  total="$(jq -r '.total_count // 0' <<< "$VL_CACHE_JSON")"
-  running="$(jq -r '.running // 0' <<< "$VL_CACHE_JSON")"
-  stopped="$(jq -r '.stopped // 0' <<< "$VL_CACHE_JSON")"
+  local fp="none"
+  [[ -z "${VL_OH_KEY:-}" ]] || fp="$(vl_key_fingerprint "$VL_OH_KEY")"
   local live_json="false"
   (( live )) && live_json="true"
   if (( as_json )); then
-    jq -nc --arg auth "$VL_AUTH_STATUS" --arg user "$VL_USER_LOGIN" \
-      --arg cs_access "$VL_CS_ACCESS" --arg expires "$VL_TOKEN_EXPIRES" \
-      --arg validated_at "$VL_VALIDATED_AT" --argjson live_check "$live_json" \
-      --arg selected "$sel" --arg connection "$conn" --arg ssh_health "$ssh_health" \
-      --argjson total "$total" --argjson running "$running" --argjson stopped "$stopped" \
-      '{auth_status: $auth, live_check: $live_check, validated_at: $validated_at,
-        github_user: $user, codespace_access: $cs_access,
-        token_expires: $expires, selected_codespace: $selected, connection: $connection,
-        ssh_health: $ssh_health,
-        counts: {total: $total, running: $running, stopped: $stopped}}'
+    jq -nc \
+      --arg provider "openhands" --arg auth "$VL_AUTH_STATUS" --arg fp "$fp" \
+      --arg key_id "${VL_KEY_ID:-}" --arg key_name "${VL_KEY_NAME:-}" --arg validated "${VL_VALIDATED_AT:-}" \
+      --arg sid "${VL_SANDBOX_ID:-}" --arg cid "${VL_CONVERSATION_ID:-}" --arg sbx "${VL_SANDBOX_STATUS:-UNKNOWN}" \
+      --arg conn "$(vl_state_get connection_status IDLE)" --arg tr "$(vl_state_get transport none)" \
+      --arg rec "$(vl_state_get recovery_status NONE)" --arg vault "${VL_VAULT_MODE:-none}" \
+      --arg last_snap "$(vl_state_get last_snapshot_at "")" --arg last_restore "$(vl_state_get last_restore_status NONE)" \
+      --arg root "$(vl_telem_get root_mode unknown)" \
+      --argjson live "$live_json" --argjson telem "${VL_TELEM_JSON:-{\}}" \
+      '{provider:$provider, live_check:$live, auth_status:$auth, key_fingerprint:$fp, key_id:$key_id,
+        key_name:$key_name, validated_at:$validated, sandbox_id:$sid, conversation_id:$cid,
+        sandbox_status:$sbx, connection_status:$conn, transport:$tr, recovery_status:$rec,
+        root_mode:$root, vault_mode:$vault, last_snapshot_at:$last_snap, last_restore_status:$last_restore,
+        telemetry:$telem}'
   else
-    local src="saved metadata"
-    (( live )) && src="live GitHub API"
-    printf 'Auth status : %s (%s)\n' "$VL_AUTH_STATUS" "$src"
-    printf 'GitHub user : %s\n' "${VL_USER_LOGIN:-none}"
-    printf 'CS access   : %s\n' "$VL_CS_ACCESS"
-    printf 'Expires     : %s\n' "${VL_TOKEN_EXPIRES:-unknown}"
-    printf 'Selected    : %s\n' "${sel:-none}"
-    printf 'Connection  : %s\n' "$conn"
-    printf 'SSH health  : %s\n' "$ssh_health"
-    printf 'Codespaces  : total=%s running=%s stopped=%s\n' "$total" "$running" "$stopped"
+    printf 'Provider    : OpenHands (%s)\n' "$VOIDLINK_API_BASE"
+    printf 'Auth        : %s (key %s, checked %s)\n' "$VL_AUTH_STATUS" "$fp" "${VL_VALIDATED_AT:-never}"
+    printf 'Sandbox     : %s [%s]\n' "${VL_SANDBOX_ID:-none}" "${VL_SANDBOX_STATUS:-UNKNOWN}"
+    printf 'Connection  : %s (transport=%s)\n' "$(vl_state_get connection_status IDLE)" "$(vl_state_get transport none)"
+    printf 'Root mode   : %s (cached %ss ago)\n' "$(vl_telem_get root_mode unknown)" "$(vl_telem_age)"
+    printf 'Recovery    : %s\n' "$(vl_state_get recovery_status NONE)"
+    printf 'Vault       : %s (last backup: %s)\n' "${VL_VAULT_MODE:-none}" "$(vl_state_get last_snapshot_at never)"
   fi
 }
 
+# Bootstrap saved or first-launch OpenHands authentication for interactive flows.
+vl_bootstrap_session() {
+  vl_state_init
+  vl_vault_load
+  vl_auth_load_saved || true
+  if [[ -n "${VL_OH_KEY:-}" ]]; then
+    vl_auth_startup_check || true
+  fi
+  local first=0
+  if [[ "$VL_AUTH_STATUS" == "none" || -z "${VL_OH_KEY:-}" ]]; then
+    first=1
+    vl_auth_prompt "${VL_AUTH_NOTICE:-}" || return 1
+  fi
+  VL_FIRST_AUTH="$first"
+  return 0
+}
+
 vl_main() {
-  local action="dashboard" arg sub_json=0 sub_live=0 assume_yes=0
+  local action="dashboard" arg sub_json=0 sub_live=0 assume_yes=0 want_root=0 force_pty=0 force_pause=0 timeout_s=300 cwd=""
+  local -a positional=()
   while (( $# > 0 )); do
     arg="$1"
+    if [[ "$action" == "exec" && ${#positional[@]} -gt 0 ]]; then
+      positional+=("$arg")
+      shift
+      continue
+    fi
     case "$arg" in
       -h|--help)      vl_usage; return 0 ;;
       -V|--version)   printf 'VOIDLINK %s\n' "$VOIDLINK_VERSION"; return 0 ;;
@@ -191,83 +238,249 @@ vl_main() {
       --no-dialog)    VOIDLINK_NO_DIALOG=1 ;;
       --self-check)   action="self-check" ;;
       --status)       action="status" ;;
+      --auth-stdin)   action="auth-stdin" ;;
+      --disconnect)   action="logout" ;;
       --json)         sub_json=1 ;;
       --live)         sub_live=1 ;;
-      --auth-stdin)   action="auth-stdin" ;;
-      --disconnect)   action="disconnect" ;;
-      --yes|-y)       assume_yes=1 ;;
-      *)
-        printf 'VOIDLINK: unknown argument: %s\nRun voidlink --help\n' "$arg" >&2
+      --root)         want_root=1 ;;
+      --pty)          force_pty=1 ;;
+      --force)        force_pause=1 ;;
+      --yes|-y)       assume_yes=1; VOIDLINK_ASSUME_YES=1 ;;
+      -t|--timeout)
+        shift
+        [[ $# -gt 0 ]] || { printf 'VOIDLINK: --timeout requires seconds\n' >&2; return 64; }
+        timeout_s="$1"
+        ;;
+      --cwd)
+        shift
+        [[ $# -gt 0 ]] || { printf 'VOIDLINK: --cwd requires a directory\n' >&2; return 64; }
+        cwd="$1"
+        ;;
+      --)
+        shift
+        while (( $# > 0 )); do positional+=("$1"); shift; done
+        break
+        ;;
+      -*)
+        printf 'VOIDLINK: unknown flag: %s\nRun voidlink --help\n' "$arg" >&2
         return 64
+        ;;
+      *)
+        if [[ "$action" == "dashboard" ]]; then
+          case "$arg" in
+            dashboard|ui) action="dashboard" ;;
+            connect|terminal|shell|ssh|exec|run|sftp|push|pull|pause|resume|backup|restore|replace|rotate|kali|vault|lifecycle|ops|doctor|auth|logout|status|self-check)
+              action="$arg"
+              [[ "$action" == "shell" || "$action" == "ssh" ]] && action="terminal"
+              [[ "$action" == "run" ]] && action="exec"
+              [[ "$action" == "rotate" ]] && action="replace"
+              ;;
+            *)
+              if [[ "$action" == "dashboard" && ${#positional[@]} -gt 0 ]]; then
+                positional+=("$arg")
+              else
+                printf 'VOIDLINK: unknown command: %s\nRun voidlink --help\n' "$arg" >&2
+                return 64
+              fi
+              ;;
+          esac
+        else
+          positional+=("$arg")
+        fi
         ;;
     esac
     shift
   done
 
+  (( sub_json )) && VOIDLINK_JSON_STDOUT=1
   vl_ui_init
   vl_install_traps
-  if [[ "$action" != "self-check" ]]; then
-    vl_init_dirs || return 1
-  else
-    vl_init_dirs || return 1
+  vl_init_dirs || return 1
+
+  if [[ "$action" == "self-check" ]]; then
+    vl_self_check "$sub_json"
+    return $?
   fi
 
+  vl_check_deps || return 1
+  vl_state_init
+  vl_vault_load
+
   case "$action" in
-    self-check)
-      vl_self_check "$sub_json"
-      return $?
-      ;;
     status)
-      vl_state_init
+      vl_auth_load_saved || true
       local st_args=()
       (( sub_json )) && st_args+=("--json")
       (( sub_live )) && st_args+=("--live")
-      vl_status_report ${st_args[@]+"${st_args[@]}"} || return $?
-      return 0
+      vl_status_report ${st_args[@]+"${st_args[@]}"}
+      return $?
       ;;
     auth-stdin)
-      vl_check_deps || return 1
-      vl_state_init
       local line=""
-      IFS= read -r line || { printf 'VOIDLINK: no token received on stdin\n' >&2; return 1; }
-      vl_auth_validate "$line"
-      local rc=$?
-      if (( rc == 0 )); then
-        vl_cache_belongs_to_user "$VL_USER_LOGIN" || vl_account_reset
-        vl_auth_persist_token "$VL_TOKEN" || return 1
-        printf 'Authenticated @%s (Codespaces access verified; token saved mode 600)\n' "$VL_USER_LOGIN"
+      IFS= read -r line || { printf 'VOIDLINK: no OpenHands API key received on stdin\n' >&2; return 1; }
+      if vl_auth_validate "$line" keep; then
+        vl_account_reset >/dev/null 2>&1 || true
+        vl_auth_save "$VL_OH_KEY" || return 1
+        printf 'Authenticated with OpenHands (key %s, %s; saved mode 600)\n' \
+          "$(vl_key_fingerprint "$VL_OH_KEY")" "$VL_KEY_SCOPE_NOTE"
         return 0
-      elif (( rc == 2 && assume_yes )); then
-        vl_cache_belongs_to_user "$VL_USER_LOGIN" || vl_account_reset
-        vl_auth_persist_token "$VL_TOKEN" || return 1
-        printf 'Authenticated @%s in LIMITED mode: %s\n' "$VL_USER_LOGIN" "$VL_API_MESSAGE" >&2
-        return 2
       fi
-      printf 'VOIDLINK authentication failed: %s\n' "$(vl_redact "$VL_API_MESSAGE")" >&2
+      printf 'VOIDLINK authentication failed: %s\n' "$(vl_redact "${VL_LAST_HTTP_ERROR:-invalid key}")" >&2
       return 1
       ;;
-    disconnect)
+    logout)
       if (( ! assume_yes )); then
-        printf 'VOIDLINK: --disconnect requires --yes for non-interactive use\n' >&2
-        return 64
+        if ! vl_confirm "Remove local OpenHands key & controller state? Remote computer is NOT deleted." "yes"; then
+          printf 'Cancelled.\n'
+          return 1
+        fi
       fi
-      vl_state_init
-      rm -f "$TOKEN_FILE" "$AUTH_FILE" 2>/dev/null || true
-      VL_TOKEN=""
-      vl_account_reset
-      printf 'Local GitHub credentials and cached state removed.\n'
+      vl_auth_purge_local
+      rm -f "$VAULT_CRED_FILE" 2>/dev/null || true
+      printf 'Local OpenHands credentials and controller state removed. Remote computer untouched.\n'
       return 0
       ;;
     dashboard)
-      vl_check_deps || return 1
-      vl_state_init
-      if ! vl_auth_bootstrap; then
-        return 0
+      vl_bootstrap_session || return 0
+      if [[ "${VL_FIRST_AUTH:-0}" == "1" ]]; then
+        VL_AUTO_CONNECT_DONE=1
+        if vl_connect_computer 1 0 1; then
+          vl_watchdog_start || true
+          vl_notify OK "OpenHands computer online: ${VL_SANDBOX_ID:0:18} · root=${VL_ROOT_MODE}."
+          sleep 1
+        else
+          vl_notify WARN "Authenticated, but computer connect did not finish: ${VL_LAST_CONNECT_ERROR}"
+          sleep 2
+        fi
       fi
       vl_dashboard
       return $?
       ;;
   esac
+
+  # Non-dashboard subcommands: require saved/env auth (prompt on TTY if missing).
+  vl_auth_load_saved || true
+  if [[ -z "${VL_OH_KEY:-}" ]]; then
+    if vl_has_tty; then
+      vl_auth_prompt "" || return 1
+    else
+      printf 'VOIDLINK: not authenticated. Run voidlink (interactive) or voidlink --auth-stdin.\n' >&2
+      return 96
+    fi
+  fi
+
+  local rc=0
+  case "$action" in
+    auth) vl_auth_settings_menu ;;
+    vault) vl_vault_menu ;;
+    lifecycle) vl_lifecycle_settings_menu ;;
+    doctor) vl_menu_diagnostics ;;
+    ops) vl_ensure_connected_ui && vl_computer_ops_menu ;;
+    connect|resume)
+      vl_connect_computer 1 0 1 || rc=$?
+      if (( rc == 0 )); then
+        vl_watchdog_start || true
+        if (( sub_json )); then
+          vl_status_report --json
+        else
+          printf 'CONNECTED sandbox=%s root=%s ssh=%s transport=%s\n' \
+            "$VL_SANDBOX_ID" "$VL_ROOT_MODE" "$VL_SSH_READY" "$(vl_state_get transport none)"
+        fi
+      else
+        printf 'VOIDLINK: connect failed: %s\n' "$(vl_redact "$VL_LAST_CONNECT_ERROR")" >&2
+      fi
+      ;;
+    terminal)
+      vl_ensure_connected_ui || return $?
+      if (( want_root )); then
+        if (( VL_SSH_READY && VL_ROOT_SSH && ! force_pty )); then
+          vl_ssh_interactive root || vl_pty_interactive root "$cwd" root || rc=$?
+        else
+          vl_pty_interactive root "$cwd" root || rc=$?
+        fi
+      elif (( VL_SSH_READY && ! force_pty )); then
+        vl_ssh_interactive "${VL_SSH_USER}" || rc=$?
+      else
+        vl_pty_interactive auto "$cwd" main || rc=$?
+      fi
+      ;;
+    sftp)
+      vl_ensure_connected_ui || return $?
+      (( VL_SSH_READY )) || { printf 'VOIDLINK: SFTP unavailable: %s\n' "${VL_SSH_STATUS_NOTE}" >&2; return 1; }
+      vl_sftp_interactive "${VL_SSH_USER}" || rc=$?
+      ;;
+    push|pull)
+      (( ${#positional[@]} >= 2 )) || { printf 'Usage: voidlink %s <src> <dst>\n' "$action" >&2; return 64; }
+      vl_ensure_connected_ui || return $?
+      if [[ "$action" == "push" ]]; then
+        if (( VL_SSH_READY )); then vl_scp_upload "${positional[0]}" "${positional[1]}" || rc=$?
+        else vl_bridge_upload "${positional[0]}" "${positional[1]}" 600 >/dev/null || rc=$?; fi
+      else
+        if (( VL_SSH_READY )); then vl_scp_download "${positional[0]}" "${positional[1]}" || rc=$?
+        else vl_bridge_download "${positional[0]}" "${positional[1]}" || rc=$?; fi
+      fi
+      ;;
+    exec)
+      (( ${#positional[@]} > 0 )) || { printf 'Usage: voidlink exec [--root] -- <command...>\n' >&2; return 64; }
+      local cmd_str=""
+      if (( ${#positional[@]} == 1 )); then
+        cmd_str="${positional[0]}"
+      else
+        printf -v cmd_str '%q ' "${positional[@]}"
+      fi
+      vl_ensure_connected_ui || return $?
+      vl_remote_exec "$cmd_str" "$want_root" "$timeout_s" "$cwd" || rc=$?
+      ;;
+    pause)
+      vl_require_live_auth || return $?
+      vl_cloud_inspect >/dev/null 2>&1 || true
+      if [[ -z "${VL_SANDBOX_ID:-}" ]]; then
+        printf 'VOIDLINK: no sandbox to pause\n' >&2
+        return 94
+      fi
+      # Bootstrap bridge only to check active-work guards unless --force given.
+      if (( ! force_pause )) && [[ "$VL_SANDBOX_STATUS" == "RUNNING" ]]; then
+        vl_bridge_bootstrap >/dev/null 2>&1 && VL_AGENT_READY=1 || true
+      fi
+      vl_pause_computer_safe cli "$force_pause" || rc=$?
+      if (( rc == 0 )); then
+        printf 'PAUSED sandbox=%s (disk & processes preserved for resume)\n' "$VL_SANDBOX_ID"
+      else
+        printf 'VOIDLINK: pause refused/failed (rc=%d): %s\n' "$rc" "$(vl_redact "$VL_LAST_HTTP_ERROR")" >&2
+      fi
+      ;;
+    backup)
+      vl_ensure_connected_ui || return $?
+      vl_vault_prompt_password || return 1
+      vl_vault_backup cli 0 || rc=$?
+      ;;
+    restore)
+      vl_ensure_connected_ui || return $?
+      vl_vault_prompt_password || return 1
+      vl_vault_restore 0 "${positional[0]:-latest}" || rc=$?
+      ;;
+    replace)
+      vl_ensure_connected_ui || return $?
+      if (( ! assume_yes )); then
+        vl_confirm "Snapshot & replace this OpenHands computer, then restore?" "yes" || return 1
+      fi
+      vl_rotate_computer 1 || rc=$?
+      ;;
+    kali)
+      vl_ensure_connected_ui || return $?
+      vl_kali_enter || rc=$?
+      ;;
+    *)
+      printf 'VOIDLINK: unhandled action %s\n' "$action" >&2
+      return 64
+      ;;
+  esac
+  return "$rc"
 }
 
 vl_main "$@"
+_vl_rc=$?
+if [[ "${VL_INTERACTIVE_STARTED:-0}" != "1" ]]; then
+  vl_stop_watchdog >/dev/null 2>&1 || true
+fi
+exit "$_vl_rc"

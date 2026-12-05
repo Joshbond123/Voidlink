@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# VOIDLINK — uninstaller. Keeps credentials by default unless --purge is given.
+# VOIDLINK v3 — uninstaller (OpenHands edition).
+# Keeps local credentials/vault config by default unless --purge is given.
+# NEVER pauses or deletes your remote OpenHands sandboxes or off-sandbox backups.
 [ -z "${__VL_LF_BOOT:-}" ] && grep -q $'\r' "${BASH_SOURCE[0]}" 2>/dev/null && { __VL_LF_BOOT=1; export __VL_LF_BOOT; _vlt="$(mktemp "${TMPDIR:-/tmp}/voidlink-uninst.XXXXXXXX")"; sed 's/\r$//' "${BASH_SOURCE[0]}" > "$_vlt"; bash "$_vlt" "$@"; _vlr=$?; rm -f "$_vlt"; exit $_vlr; } #
 set -Eeuo pipefail
 
@@ -23,19 +25,24 @@ CONFIG_DIR="${VOIDLINK_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/voidlink}"
 STATE_DIR="${VOIDLINK_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/voidlink}"
 
 if (( ! ASSUME_YES )); then
-  read -r -p "Remove VOIDLINK from $APP_DIR and $LAUNCHER? [y/N]: " ans || exit 1
+  read -r -p "Remove VOIDLINK from $APP_DIR and $LAUNCHER? (Remote OpenHands computer is untouched) [y/N]: " ans || exit 1
   [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]] || { echo "Cancelled."; exit 0; }
 fi
 
-rm -rf -- "$APP_DIR"
+# Only delete APP_DIR if it looks like a VOIDLINK install (safety guard).
+if [[ -f "$APP_DIR/bin/voidlink" && -d "$APP_DIR/lib" && -f "$APP_DIR/lib/core.sh" ]]; then
+  rm -rf -- "$APP_DIR"
+else
+  echo "Skipped $APP_DIR (not a recognized VOIDLINK install directory)."
+fi
 if [[ -f "$LAUNCHER" ]] && grep -q "VOIDLINK_APP_DIR=" "$LAUNCHER" 2>/dev/null; then
   rm -f -- "$LAUNCHER"
 fi
-echo "VOIDLINK application files removed."
+echo "VOIDLINK application files removed. Remote OpenHands computer was NOT modified."
 
 if (( PURGE )); then
   rm -rf -- "$CONFIG_DIR" "$STATE_DIR"
-  echo "Local credentials, selection state, cache, and logs purged."
+  echo "Local OpenHands key, vault config, controller SSH keypair, state, cache, and logs purged."
 else
   echo "Kept local credentials/state in $CONFIG_DIR and $STATE_DIR (use --purge to delete)."
 fi

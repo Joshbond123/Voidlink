@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# VOIDLINK — Android Termux installer.
+# VOIDLINK v3 — Android Termux installer (OpenHands remote computer controller).
 # Safe to run from Android shared storage (noexec) via:  bash install.sh
 # CRLF self-heal: trailing `#` absorbs any CR on this line so Windows/Android
 # editors cannot break `bash install.sh` before normalization runs.
@@ -48,8 +48,8 @@ if [[ -n "${NO_COLOR:-}" || ! -t 1 ]]; then
   C_RED="" C_DIM="" C_BOLD="" C_RST=""
 fi
 
-printf '\n  %b%s▒▒ VOIDLINK // TERMUX INSTALLER ▒▒%b\n' "$C_RED" "$C_BOLD" "$C_RST"
-printf '  %bRemote Cybersecurity Operations Terminal for GitHub Codespaces%b\n\n' "$C_DIM" "$C_RST"
+printf '\n  %b%s▒▒ VOIDLINK v3 // TERMUX INSTALLER ▒▒%b\n' "$C_RED" "$C_BOLD" "$C_RST"
+printf '  %bOpenHands Sandbox Computer — Remote Cybersecurity Operations Controller%b\n\n' "$C_DIM" "$C_RST"
 
 # 1. Verify Termux environment.
 if (( ! IS_TERMUX && ! ALLOW_NON_TERMUX )); then
@@ -71,43 +71,58 @@ case "$SOURCE_DIR" in
     ;;
 esac
 
-[[ -f "$SOURCE_DIR/bin/voidlink" && -d "$SOURCE_DIR/lib" ]] || {
-  printf '  [FAIL] Incomplete package: bin/voidlink or lib/ missing next to install.sh (%s)\n' "$SOURCE_DIR" >&2
+[[ -f "$SOURCE_DIR/bin/voidlink" && -d "$SOURCE_DIR/lib" && -f "$SOURCE_DIR/sandbox/vl_agent" ]] || {
+  printf '  [FAIL] Incomplete package: bin/voidlink, lib/, or sandbox/vl_agent missing (%s)\n' "$SOURCE_DIR" >&2
   exit 66
 }
 
-# 2. Install missing dependencies.
+# 2. Install missing dependencies. NO GitHub CLI (`gh`) is required or installed.
 declare -A CMD_PKG=(
   [curl]="curl"
   [jq]="jq"
-  [gh]="gh"
   [ssh]="openssh"
   [ssh-keygen]="openssh"
+  [sftp]="openssh"
+  [scp]="openssh"
   [stty]="coreutils"
+  [base64]="coreutils"
+  [tar]="tar"
   [sed]="sed"
   [tput]="ncurses-utils"
 )
 missing_pkgs=()
-for cmd in curl jq gh ssh ssh-keygen stty sed tput; do
+for cmd in curl jq ssh ssh-keygen sftp scp stty base64 tar sed tput; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     missing_pkgs+=("${CMD_PKG[$cmd]}")
   fi
 done
 
+# WebSocket transport: prefer Termux `websocat` (~5 MiB, native TLS+Basic auth via env).
+# Accept Node >=22 global WebSocket as a valid alternative when websocat is absent.
+have_ws=0
+if command -v websocat >/dev/null 2>&1; then
+  have_ws=1
+elif command -v node >/dev/null 2>&1; then
+  nmaj="$(node -p 'parseInt(process.versions.node.split(".")[0],10)' 2>/dev/null || printf '0')"
+  [[ "$nmaj" =~ ^[0-9]+$ ]] && (( nmaj >= 22 )) && have_ws=1
+fi
+if (( ! have_ws )); then
+  missing_pkgs+=("websocat")
+fi
+
+# Deduplicate package list.
 if (( ${#missing_pkgs[@]} > 0 )); then
-  printf '  [2/6] Installing required packages: %s\n' "${missing_pkgs[*]}"
+  mapfile -t missing_pkgs < <(printf '%s\n' "${missing_pkgs[@]}" | sort -u)
+  printf '  [2/6] Installing required Termux packages: %s\n' "${missing_pkgs[*]}"
   if command -v pkg >/dev/null 2>&1; then
     pkg update -y || printf '  [WARN] pkg update failed; attempting install from cached package lists...\n'
     pkg install -y "${missing_pkgs[@]}"
-  elif command -v apt-get >/dev/null 2>&1 && (( ! IS_TERMUX )); then
-    printf '  [FAIL] Missing tools (%s) and pkg is unavailable. Install them with your system package manager.\n' "${missing_pkgs[*]}" >&2
-    exit 1
   else
-    printf '  [FAIL] Missing tools and Termux pkg manager not found.\n' >&2
+    printf '  [FAIL] Missing tools (%s) and Termux pkg manager is unavailable.\n' "${missing_pkgs[*]}" >&2
     exit 1
   fi
 else
-  printf '  [2/6] All required dependencies already present\n'
+  printf '  [2/6] All required dependencies already present (no gh CLI needed)\n'
 fi
 
 # dialog is optional: cyberpunk popups use it when available, native TUI otherwise.
@@ -120,8 +135,7 @@ if ! command -v dialog >/dev/null 2>&1 && command -v pkg >/dev/null 2>&1; then
   fi
 fi
 
-# Verify required binaries after package step.
-for cmd in curl jq gh; do
+for cmd in curl jq ssh ssh-keygen; do
   command -v "$cmd" >/dev/null 2>&1 || {
     printf '  [FAIL] Required dependency still missing after install: %s\n' "$cmd" >&2
     exit 1
@@ -136,19 +150,18 @@ BACKUP_DIR="${APP_DIR}.old.$$"
 
 printf '  [3/6] Staging application into %s\n' "$APP_DIR"
 rm -rf -- "$STAGE_DIR"
-( umask 077; mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/lib" "$BIN_DIR" )
+( umask 077; mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/lib" "$STAGE_DIR/sandbox" "$BIN_DIR" )
 cp "$SOURCE_DIR/bin/voidlink" "$STAGE_DIR/bin/voidlink"
 cp "$SOURCE_DIR"/lib/*.sh "$STAGE_DIR/lib/"
+cp "$SOURCE_DIR/lib/ws_client.js" "$STAGE_DIR/lib/ws_client.js"
+cp "$SOURCE_DIR/sandbox/vl_agent" "$STAGE_DIR/sandbox/vl_agent"
 for extra in uninstall.sh README.md TEST_REPORT.md VERSION; do
   [[ ! -f "$SOURCE_DIR/$extra" ]] || cp "$SOURCE_DIR/$extra" "$STAGE_DIR/$extra"
 done
-if [[ -d "$SOURCE_DIR/.devcontainer" ]]; then
-  mkdir -p "$STAGE_DIR/.devcontainer"
-  cp "$SOURCE_DIR"/.devcontainer/* "$STAGE_DIR/.devcontainer/"
-fi
 
 # Normalize Windows/Android-editor CRLF endings so case patterns & shebangs never break.
-# Rewrite shebangs to $PREFIX/bin/bash because Android lacks /usr/bin/env.
+# Rewrite bash shebangs to $PREFIX/bin/bash because Android lacks /usr/bin/env.
+# sandbox/vl_agent runs INSIDE the Linux sandbox, so it keeps #!/usr/bin/env python3.
 normalize_script() {
   local file="$1" tmp="$1.norm.$$"
   sed -e 's/\r$//' -e "1s|^#!.*bash.*|#!${PREFIX}/bin/bash|" "$file" > "$tmp"
@@ -158,14 +171,9 @@ normalize_script() {
 for f in "$STAGE_DIR/bin/voidlink" "$STAGE_DIR"/lib/*.sh; do
   normalize_script "$f"
 done
-if [[ -d "$STAGE_DIR/.devcontainer" ]]; then
-  for f in "$STAGE_DIR"/.devcontainer/*; do
-    [[ ! -f "$f" ]] || sed -i -e 's/\r$//' -e "1s|^#!.*bash.*|#!${PREFIX}/bin/bash|" "$f"
-  done
-fi
+sed -i 's/\r$//' "$STAGE_DIR/lib/ws_client.js" "$STAGE_DIR/sandbox/vl_agent"
 if [[ -f "$STAGE_DIR/uninstall.sh" ]]; then
   normalize_script "$STAGE_DIR/uninstall.sh"
-  # Record actual install prefix/path so uninstall works in a fresh shell.
   sed -i \
     -e "s|^VL_INSTALLED_APP_DIR=.*|VL_INSTALLED_APP_DIR=\"${APP_DIR}\"|" \
     -e "s|^VL_INSTALLED_PREFIX=.*|VL_INSTALLED_PREFIX=\"${PREFIX}\"|" \
@@ -174,9 +182,9 @@ fi
 
 # 4. Configure strict private permissions before swapping into place.
 printf '  [4/6] Applying private permissions (700 dirs / 600 data / 700 executables)\n'
-chmod 700 "$STAGE_DIR" "$STAGE_DIR/bin" "$STAGE_DIR/lib"
+chmod 700 "$STAGE_DIR" "$STAGE_DIR/bin" "$STAGE_DIR/lib" "$STAGE_DIR/sandbox"
 find "$STAGE_DIR" -type f -exec chmod 600 {} +
-chmod 700 "$STAGE_DIR/bin/voidlink"
+chmod 700 "$STAGE_DIR/bin/voidlink" "$STAGE_DIR/sandbox/vl_agent"
 [[ ! -f "$STAGE_DIR/uninstall.sh" ]] || chmod 700 "$STAGE_DIR/uninstall.sh"
 
 rm -rf -- "$BACKUP_DIR"
@@ -195,7 +203,7 @@ printf '  [5/6] Creating global launcher: %s/voidlink\n' "$BIN_DIR"
 LAUNCHER_TMP="$BIN_DIR/.voidlink.launcher.$$"
 ( umask 077; cat > "$LAUNCHER_TMP" <<EOF
 #!${PREFIX}/bin/bash
-# Generated by VOIDLINK installer — resolves app in Termux private home.
+# Generated by VOIDLINK v3 installer — OpenHands remote computer controller.
 VOIDLINK_APP_DIR="${APP_DIR}"
 export VOIDLINK_APP_DIR
 if [ ! -x "\$VOIDLINK_APP_DIR/bin/voidlink" ]; then
@@ -208,12 +216,22 @@ EOF
 chmod 700 "$LAUNCHER_TMP"
 mv -f -- "$LAUNCHER_TMP" "$BIN_DIR/voidlink"
 
+# Purge any legacy v1/v2 GitHub Codespaces PAT/selection files on upgrade.
+for legacy in \
+  "${VOIDLINK_HOME:-$HOME/.config/voidlink}/github_pat" \
+  "${VOIDLINK_HOME:-$HOME/.config/voidlink}/selected_codespace" \
+  "${VOIDLINK_HOME:-$HOME/.config/voidlink}/credentials/token" \
+  "${VOIDLINK_STATE_DIR:-$HOME/.local/state/voidlink}/cache/codespaces.json"; do
+  [[ ! -f "$legacy" ]] || rm -f -- "$legacy"
+done
+
 # Verify installation before declaring success.
 VOIDLINK_ALLOW_NON_TERMUX=1 "$BIN_DIR/voidlink" --self-check >/dev/null
 printf '  [6/6] Installation verified successfully\n'
 printf '\n  %b%sINSTALLATION COMPLETE%b\n' "$C_RED" "$C_BOLD" "$C_RST"
 printf '  Launch anytime with: %bvoidlink%b\n' "$C_BOLD" "$C_RST"
-printf '  Credentials stored : %s\n' "${VOIDLINK_HOME:-$HOME/.config/voidlink}/credentials/token (0600)"
+printf '  OpenHands key      : %s (0600)\n' "${VOIDLINK_HOME:-$HOME/.config/voidlink}/credentials/openhands_key"
+printf '  Get an API key     : https://app.all-hands.dev/settings/api-keys\n'
 printf '  Uninstall          : bash %s/uninstall.sh\n\n' "$APP_DIR"
 
 # 6. Start VOIDLINK automatically.

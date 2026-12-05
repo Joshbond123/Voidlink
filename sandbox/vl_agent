@@ -1,0 +1,2496 @@
+#!/usr/bin/env python3
+"""VOIDLINK v3 in-sandbox bridge agent (pure Python 3.8+ stdlib, zero pip packages).
+
+Runs INSIDE the OpenHands sandbox. Termux never stores sandbox files locally.
+Exposes over HTTP + RFC 6455 WebSocket (behind TLS + per-boot Basic/ bearer token):
+  GET  /health               liveness + version
+  GET  /telemetry            real uid/sudo/caps, cgroup CPU/RAM, disk, busy & idle state
+  POST /activity             heartbeat from controller
+  POST /exec                 bounded non-interactive bash execution
+  POST /pty/list             live/detached PTY sessions
+  WS   /ws/pty               full interactive reattachable PTY (Ctrl+C, resize, replay)
+  WS   /ws/tunnel?port=22    loopback TCP pipe (SSH / SFTP / dev-server port forward)
+  GET  /file?path=...        streaming download
+  PUT  /file?path=...&mode=  streaming atomic upload (temp file + os.replace)
+  POST /ls                   directory listing / stat
+  POST /ssh/ensure           provision loopback sshd + SFTP with pinned Ed25519 host key
+  POST /busy                 register/renew an explicit long-running operation guard
+  POST /vault/start          run restic/rclone job inside sandbox (direct to remote repo)
+  GET  /vault/status?id=...  poll vault job output/status without holding a socket
+  POST /vault/cancel         cancel a running vault job (explicit user action only)
+
+Security:
+  - Token read from env VL_AGENT_TOKEN or --token-file (0600, tmpfs); NEVER argv.
+  - Constant-time comparison on every HTTP request and before any WS 101 upgrade.
+  - SSH tunneling is restricted to 127.0.0.1 and excludes agent-server/self ports.
+  - Never pauses the sandbox on its own; pause decisions belong to the controller
+    after confirming active_clients == 0, active_ssh == 0, and busy == false.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import collections
+import errno
+import fcntl
+import grp
+import hashlib
+import hmac
+import json
+import os
+import pathlib
+import pwd
+import re
+import select
+import shutil
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+import traceback
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+AGENT_VERSION = "3.0.0"
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+MAX_WS_FRAME = 4 * 1024 * 1024
+MAX_HTTP_JSON = 2 * 1024 * 1024
+MAX_UPLOAD_BYTES = 8 * 1024 * 1024 * 1024  # streamed, 64 KiB at a time
+REPLAY_BYTES = 64 * 1024
+PTY_ORPHAN_IDLE_TTL = 1800          # 30 min with no client and no foreground command
+PTY_EXITED_TTL = 600                # keep exit status briefly for reattach/inspection
+BUSY_PROC_NAMES = {
+    "apt", "apt-get", "apt-cache", "dpkg", "dpkg-deb", "unattended-upgr", "unattended-upgrade",
+    "dnf", "yum", "rpm", "apk", "pacman", "zypper",
+    "pip", "pip3", "uv", "poetry", "pipenv", "conda", "mamba",
+    "npm", "pnpm", "yarn", "bun", "corepack",
+    "cargo", "rustc", "go", "gem", "bundle", "composer", "mvn", "gradle", "make", "ninja", "cmake",
+    "restic", "rclone", "rsync", "scp", "sftp", "sftp-server", "curl", "wget", "aria2c",
+    "git", "tar", "xz", "zstd", "gzip", "dd", "docker", "podman", "buildah", "proot", "debootstrap",
+}
+SELF_NAMES = {"vl_agent", "python3", "python", "openhands", "uvicorn", "tini", "sshd", "sshd-session", "bash", "sh", "zsh", "ps"}
+
+
+def now() -> float:
+    return time.time()
+
+
+def iso(ts: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+def read_text(path: str, default: str = "") -> str:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return default
+
+
+def safe_json(raw: bytes):
+    try:
+        return json.loads(raw.decode("utf-8")) if raw else {}
+    except Exception:
+        return None
+
+
+class State:
+    def __init__(self, token: str, state_dir: str, port: int):
+        self.token = token
+        self.state_dir = state_dir
+        self.port = port
+        self.started = now()
+        self.last_activity = now()
+        self.lock = threading.RLock()
+        self.active_ws = 0
+        self.pty_sessions = {}
+        self.vault_jobs = {}
+        self.busy_marks = {}
+        self.ssh_info = {"enabled": False, "port": None, "user": None, "fingerprint": None, "root_ssh": False}
+        self._sudo_cache = {"ts": 0.0, "ok": False}
+        self._cpu_prev = None
+        self._cap_cache = {"ts": 0.0, "data": None}
+        self.blocked_ports = {port, 8000}
+
+    def touch(self):
+        with self.lock:
+            self.last_activity = now()
+        try:
+            pathlib.Path(self.state_dir, "last_activity").write_text(str(int(now())), encoding="ascii")
+        except OSError:
+            pass
+
+    def check_token(self, supplied: str) -> bool:
+        if not supplied or not self.token:
+            return False
+        return hmac.compare_digest(supplied.encode("utf-8", "replace"), self.token.encode("utf-8"))
+
+    def sudo_ok(self) -> bool:
+        if os.geteuid() == 0:
+            return True
+        if os.environ.get("VL_AGENT_DISABLE_SUDO") == "1":
+            return False
+        with self.lock:
+            if now() - self._sudo_cache["ts"] < 45:
+                return bool(self._sudo_cache["ok"])
+        ok = False
+        if shutil.which("sudo"):
+            try:
+                rc = subprocess.run(
+                    ["sudo", "-n", "true"], stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+                ).returncode
+                ok = rc == 0
+            except Exception:
+                ok = False
+        with self.lock:
+            self._sudo_cache = {"ts": now(), "ok": ok}
+        return ok
+
+
+STATE: State = None  # set in main()
+
+
+# ---------------------------------------------------------------------------
+# Telemetry: real privileges, cgroup limits, busy processes, SSH & PTY activity
+# ---------------------------------------------------------------------------
+
+def cap_eff() -> int:
+    for line in read_text("/proc/self/status").splitlines():
+        if line.startswith("CapEff:"):
+            try:
+                return int(line.split()[1], 16)
+            except (ValueError, IndexError):
+                return 0
+    return 0
+
+
+def userns_active() -> bool:
+    m = read_text("/proc/self/uid_map").strip().split()
+    if len(m) >= 3:
+        try:
+            return not (int(m[0]) == 0 and int(m[1]) == 0 and int(m[2]) == 4294967295)
+        except ValueError:
+            return False
+    return False
+
+
+def cgroup_cpu_quota():
+    # cgroup v2: "max 100000" or "200000 100000" -> 2.0 CPUs
+    raw = read_text("/sys/fs/cgroup/cpu.max").strip().split()
+    if len(raw) == 2 and raw[0] != "max":
+        try:
+            return max(1, round(int(raw[0]) / max(1, int(raw[1])), 2))
+        except ValueError:
+            pass
+    # cgroup v1
+    q = read_text("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").strip()
+    p = read_text("/sys/fs/cgroup/cpu/cpu.cfs_period_us").strip()
+    try:
+        if int(q) > 0 and int(p) > 0:
+            return max(1, round(int(q) / int(p), 2))
+    except ValueError:
+        pass
+    return None
+
+
+def read_cpu_ticks():
+    line = read_text("/proc/stat").splitlines()
+    if not line or not line[0].startswith("cpu "):
+        return None
+    parts = [int(x) for x in line[0].split()[1:]]
+    idle = parts[3] + (parts[4] if len(parts) > 4 else 0)
+    total = sum(parts)
+    return total, idle
+
+
+def memory_mb():
+    limit = None
+    used = None
+    raw_max = read_text("/sys/fs/cgroup/memory.max").strip()
+    raw_cur = read_text("/sys/fs/cgroup/memory.current").strip()
+    if raw_max and raw_max != "max" and raw_cur:
+        try:
+            lim_i, cur_i = int(raw_max), int(raw_cur)
+            if 0 < lim_i < (1 << 60):
+                limit, used = lim_i / (1024 * 1024), cur_i / (1024 * 1024)
+        except ValueError:
+            pass
+    if limit is None:
+        l1 = read_text("/sys/fs/cgroup/memory/memory.limit_in_bytes").strip()
+        u1 = read_text("/sys/fs/cgroup/memory/memory.usage_in_bytes").strip()
+        try:
+            if l1 and u1 and 0 < int(l1) < (1 << 60):
+                limit, used = int(l1) / (1024 * 1024), int(u1) / (1024 * 1024)
+        except ValueError:
+            pass
+    if limit is None:
+        info = {}
+        for line in read_text("/proc/meminfo").splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                info[k.strip()] = v.strip().split()[0]
+        try:
+            total_kb = int(info.get("MemTotal", "0"))
+            avail_kb = int(info.get("MemAvailable", info.get("MemFree", "0")))
+            limit = total_kb / 1024.0
+            used = max(0, total_kb - avail_kb) / 1024.0
+        except ValueError:
+            limit, used = 0.0, 0.0
+    pct = round((used / limit) * 100.0, 1) if limit else None
+    return round(limit or 0), round(used or 0), pct
+
+
+def os_pretty() -> str:
+    for line in read_text("/etc/os-release").splitlines():
+        if line.startswith("PRETTY_NAME="):
+            return line.split("=", 1)[1].strip().strip('"')
+    return "Linux"
+
+
+def _is_loopback_hex(hex_addr: str, v6: bool) -> bool:
+    h = hex_addr.upper()
+    if v6:
+        return h == ("0" * 31 + "1")
+    return h == "0100007F"  # 127.0.0.1 in /proc/net/tcp little-endian
+
+
+def ssh_established_count(port) -> int:
+    if not port:
+        return 0
+    hex_port = f"{int(port):04X}"
+    count = 0
+    for table, v6 in (("/proc/net/tcp", False), ("/proc/net/tcp6", True)):
+        for line in read_text(table).splitlines()[1:]:
+            cols = line.split()
+            if len(cols) > 3 and cols[3] == "01":  # ESTABLISHED
+                laddr, _, lport = cols[1].rpartition(":")
+                raddr, _, _ = cols[2].rpartition(":")
+                if lport.upper() == hex_port and _is_loopback_hex(laddr, v6) and _is_loopback_hex(raddr, v6):
+                    count += 1
+    return count
+
+
+def scan_busy_processes():
+    reasons = []
+    seen = set()
+    self_pid = os.getpid()
+    try:
+        clk_tck = os.sysconf("SC_CLK_TCK") or 100
+        uptime_now = float(read_text("/proc/uptime").split()[0])
+    except (OSError, ValueError, IndexError):
+        clk_tck, uptime_now = 100, 0.0
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        entries = []
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == self_pid:
+            continue
+        try:
+            raw = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        argv = [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+        if not argv:
+            continue
+        comm = read_text(f"/proc/{pid}/comm").strip() or os.path.basename(argv[0])
+        # Skip our own helper tree and agent-server.
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            exe = ""
+        if exe.endswith("/vl_agent") or (argv and argv[0].endswith("/vl_agent")):
+            continue
+        if any("vl_agent" in a for a in argv[:2]):
+            continue
+        base = os.path.basename(comm)
+        if base in BUSY_PROC_NAMES:
+            # Ignore `curl`/`wget` spawned by our own telemetry or idle health checks.
+            stat_line = read_text(f"/proc/{pid}/stat")
+            ppid = 0
+            try:
+                ppid = int(stat_line.rsplit(")", 1)[1].split()[1])
+            except (IndexError, ValueError):
+                pass
+            if ppid == self_pid and base in {"curl", "wget", "tar", "ps"}:
+                continue
+            # Ignore kernel/helper sleep loops like `git gc --auto` if in zombie state.
+            state_ch = ""
+            try:
+                state_ch = stat_line.rsplit(")", 1)[1].split()[0]
+            except (IndexError, ValueError):
+                pass
+            if state_ch in ("Z", "X"):
+                continue
+            # Ignore sub-3s, low-CPU transient helpers (health curls, git status, short tar probes).
+            # Real builds/scans/installs either exceed 3s, burn >=0.5s CPU, or run in a PTY (caught
+            # immediately by pty_foreground_busy()).
+            try:
+                fields = stat_line.rsplit(")", 1)[1].split()
+                cpu_s = (int(fields[11]) + int(fields[12])) / float(clk_tck)
+                age_s = uptime_now - (int(fields[19]) / float(clk_tck)) if uptime_now else 99.0
+                if age_s < 3.0 and cpu_s < 0.5:
+                    continue
+            except (IndexError, ValueError):
+                pass
+            if base not in seen and len(reasons) < 8:
+                seen.add(base)
+                cmd_preview = " ".join(argv[:2])[:48]
+                # Never include args after flags that could hold tokens.
+                cmd_preview = re.sub(r"sk-[A-Za-z0-9_-]+", "[REDACTED]", cmd_preview)
+                reasons.append(f"{base}({pid})")
+    return reasons
+
+
+def pty_foreground_busy():
+    reasons = []
+    with STATE.lock:
+        sessions = list(STATE.pty_sessions.values())
+    for s in sessions:
+        if s.exit_code is not None:
+            continue
+        fg = s.foreground_pgid()
+        if fg and s.pid and fg != s.pid:
+            comm = read_text(f"/proc/{fg}/comm").strip() or f"pgid:{fg}"
+            reasons.append(f"pty:{comm}" if comm else f"pty:{fg}")
+        if s.client_count() > 0:
+            reasons.append("pty-client")
+    return reasons
+
+
+def cur_is_root() -> bool:
+    return os.geteuid() == 0
+
+
+def default_workspace_dir() -> str:
+    env_ws = os.environ.get("VL_WORKSPACE_DIR", "")
+    if env_ws and os.path.isdir(env_ws):
+        return env_ws
+    for cand in ("/workspace/project", "/workspace"):
+        if os.path.isdir(cand):
+            return cand
+    return os.path.expanduser("~")
+
+
+def collect_telemetry() -> dict:
+    euid = os.geteuid()
+    uid = os.getuid()
+    try:
+        user = pwd.getpwuid(uid).pw_name
+    except KeyError:
+        user = str(uid)
+    sudo_ok = STATE.sudo_ok()
+    if euid == 0:
+        root_mode = "root"
+    elif sudo_ok:
+        root_mode = "sudo"
+    else:
+        root_mode = "none"
+
+    ce = cap_eff()
+    cap_sys_admin = bool(ce & (1 << 21))
+    cap_sys_chroot = bool(ce & (1 << 18))
+    unshare_ok = False
+    if userns_active() or cap_sys_admin:
+        unshare_ok = True
+    else:
+        # Check sysctl without spawning userns (fast, non-invasive).
+        unshare_ok = read_text("/proc/sys/kernel/unprivileged_userns_clone", "1").strip() != "0"
+
+    cpus_host = os.cpu_count() or 1
+    cpus_quota = cgroup_cpu_quota()
+    cpus = cpus_quota if cpus_quota and cpus_quota < cpus_host else cpus_host
+
+    cur_ticks = read_cpu_ticks()
+    cpu_pct = None
+    with STATE.lock:
+        prev = STATE._cpu_prev
+        STATE._cpu_prev = cur_ticks
+    if cur_ticks and prev:
+        dt = cur_ticks[0] - prev[0]
+        di = cur_ticks[1] - prev[1]
+        if dt > 0:
+            cpu_pct = round(max(0.0, min(100.0, (1.0 - (di / dt)) * 100.0)), 1)
+
+    try:
+        load1 = round(os.getloadavg()[0], 2)
+    except OSError:
+        load1 = None
+
+    mem_total_mb, mem_used_mb, mem_pct = memory_mb()
+    try:
+        du = shutil.disk_usage("/workspace" if os.path.isdir("/workspace") else "/")
+        disk_total_gb = round(du.total / (1024 ** 3), 2)
+        disk_used_gb = round(du.used / (1024 ** 3), 2)
+        disk_pct = round((du.used / du.total) * 100.0, 1) if du.total else None
+    except OSError:
+        disk_total_gb = disk_used_gb = 0
+        disk_pct = None
+
+    boot_time = 0
+    for line in read_text("/proc/stat").splitlines():
+        if line.startswith("btime "):
+            try:
+                boot_time = int(line.split()[1])
+            except (ValueError, IndexError):
+                pass
+            break
+    try:
+        uptime_s = int(float(read_text("/proc/uptime").split()[0]))
+    except (ValueError, IndexError):
+        uptime_s = 0
+
+    pid1 = read_text("/proc/1/comm").strip()
+    ssh_port = STATE.ssh_info.get("port") if STATE.ssh_info.get("enabled") else None
+    active_ssh = ssh_established_count(ssh_port)
+    with STATE.lock:
+        active_ws = STATE.active_ws
+        last_activity = STATE.last_activity
+        marks = [k for k, exp in STATE.busy_marks.items() if exp > now()]
+        STATE.busy_marks = {k: v for k, v in STATE.busy_marks.items() if v > now()}
+        vault_running = [j.job_id for j in STATE.vault_jobs.values() if j.running]
+
+    pty_reasons = pty_foreground_busy()
+    proc_reasons = scan_busy_processes()
+    reasons = []
+    for r in marks + [f"vault:{v}" for v in vault_running] + pty_reasons + proc_reasons:
+        if r not in reasons:
+            reasons.append(r)
+    if active_ssh > 0:
+        reasons.insert(0, "ssh-session")
+    # Active streams mean the user is interacting right now; treat "pty-client" alone as
+    # connection-active (prevents idle pause) rather than a background CPU busy job.
+    connected = (active_ws > 0) or (active_ssh > 0) or any(r.startswith("pty-client") for r in reasons)
+    idle_s = max(0, int(now() - last_activity))
+
+    platform_idle = os.environ.get("OH_RUNTIME_IDLE_TIMEOUT_SECONDS") or os.environ.get("RUNTIME_IDLE_TIMEOUT_SECONDS")
+    try:
+        platform_idle_s = int(platform_idle) if platform_idle else 1200
+    except ValueError:
+        platform_idle_s = 1200
+
+    kali_mode = "not_installed"
+    if os.path.exists("/opt/voidlink/kali/rootfs/etc/debian_version") or os.path.exists(os.path.expanduser("~/.voidlink/kali/rootfs")):
+        kali_mode = "rootfs_ready"
+    elif os.path.exists("/etc/kali-motd") or "kali" in os_pretty().lower():
+        kali_mode = "native"
+
+    workspace_dir = default_workspace_dir()
+
+    return {
+        "uid": uid,
+        "euid": euid,
+        "user": user,
+        "root_mode": root_mode,
+        "hostname": socket.gethostname(),
+        "os_pretty": os_pretty(),
+        "kernel": os.uname().release,
+        "arch": os.uname().machine,
+        "cpus": int(cpus) if float(cpus).is_integer() else cpus,
+        "cpu_pct": cpu_pct,
+        "load1": load1,
+        "mem_total_mb": mem_total_mb,
+        "mem_used_mb": mem_used_mb,
+        "mem_pct": mem_pct,
+        "disk_total_gb": disk_total_gb,
+        "disk_used_gb": disk_used_gb,
+        "disk_pct": disk_pct,
+        "boot_time": boot_time,
+        "uptime_s": uptime_s,
+        "server_uptime_s": int(now() - STATE.started),
+        "platform_idle_timeout_s": platform_idle_s,
+        "idle_s": idle_s,
+        "active_clients": active_ws,
+        "active_ssh": active_ssh,
+        "connected": connected,
+        "busy": bool([r for r in reasons if r != "pty-client"]),
+        "busy_reasons": reasons[:10],
+        "pid1": pid1,
+        "systemd": pid1 == "systemd",
+        "cap_sys_admin": cap_sys_admin,
+        "cap_sys_chroot": cap_sys_chroot,
+        "userns": userns_active(),
+        "userns_available": unshare_ok,
+        "chroot_ok": cap_sys_chroot,
+        "kali_mode": kali_mode,
+        "workspace_dir": workspace_dir,
+        "home": os.path.expanduser("~"),
+        "agent_version": AGENT_VERSION,
+        "ssh_enabled": bool(STATE.ssh_info.get("enabled")),
+        "ssh_port": ssh_port,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Minimal RFC 6455 WebSocket framing over BaseHTTPRequestHandler's rfile/wfile
+# ---------------------------------------------------------------------------
+
+class WSClose(Exception):
+    def __init__(self, code=1000, reason=""):
+        super().__init__(reason)
+        self.code = code
+        self.reason = reason
+
+
+class WebSocket:
+    def __init__(self, rfile, wfile, sock: socket.socket):
+        self.rfile = rfile
+        self.wfile = wfile
+        self.sock = sock
+        self.wlock = threading.Lock()
+        self.closed = False
+        self.last_pong = now()
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+
+    @staticmethod
+    def accept_key(client_key: str) -> str:
+        digest = hashlib.sha1((client_key + WS_GUID).encode("ascii")).digest()
+        return base64.b64encode(digest).decode("ascii")
+
+    def _read_exact(self, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self.rfile.read(n - len(buf))
+            if not chunk:
+                raise WSClose(1006, "eof")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def send_frame(self, opcode: int, payload: bytes) -> bool:
+        if self.closed:
+            return False
+        n = len(payload)
+        if n < 126:
+            header = struct.pack("!BB", 0x80 | opcode, n)
+        elif n < 65536:
+            header = struct.pack("!BBH", 0x80 | opcode, 126, n)
+        else:
+            header = struct.pack("!BBQ", 0x80 | opcode, 127, n)
+        try:
+            with self.wlock:
+                self.wfile.write(header + payload)
+                self.wfile.flush()
+            return True
+        except (OSError, ValueError):
+            self.closed = True
+            return False
+
+    def send_binary(self, data: bytes) -> bool:
+        return self.send_frame(0x2, data)
+
+    def send_json(self, obj: dict) -> bool:
+        return self.send_frame(0x1, json.dumps(obj, separators=(",", ":")).encode("utf-8"))
+
+    def send_close(self, code: int = 1000, reason: str = ""):
+        if not self.closed:
+            payload = struct.pack("!H", code) + reason.encode("utf-8", "replace")[:120]
+            self.send_frame(0x8, payload)
+            self.closed = True
+
+    def recv_message(self):
+        """Return (opcode, bytes) for text/binary, None on close. Handles ping/pong/fragmentation."""
+        frags = bytearray()
+        frag_op = None
+        while True:
+            hdr = self._read_exact(2)
+            b0, b1 = hdr[0], hdr[1]
+            fin = bool(b0 & 0x80)
+            if b0 & 0x70:
+                raise WSClose(1002, "rsv bits set")
+            opcode = b0 & 0x0F
+            masked = bool(b1 & 0x80)
+            length = b1 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._read_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._read_exact(8))[0]
+            if length > MAX_WS_FRAME:
+                raise WSClose(1009, "frame too large")
+            mask = self._read_exact(4) if masked else None
+            payload = self._read_exact(length) if length else b""
+            if mask and payload:
+                # Fast vectorized unmask via big-int XOR.
+                plen = len(payload)
+                ext_mask = (mask * ((plen // 4) + 1))[:plen]
+                payload = (
+                    int.from_bytes(payload, "big") ^ int.from_bytes(ext_mask, "big")
+                ).to_bytes(plen, "big")
+
+            if opcode == 0x8:
+                code = struct.unpack("!H", payload[:2])[0] if len(payload) >= 2 else 1000
+                self.send_close(code)
+                raise WSClose(code, "peer close")
+            if opcode == 0x9:
+                self.last_pong = now()
+                self.send_frame(0xA, payload)
+                continue
+            if opcode == 0xA:
+                self.last_pong = now()
+                continue
+            if opcode in (0x1, 0x2):
+                if fin:
+                    return opcode, payload
+                frag_op = opcode
+                frags = bytearray(payload)
+                continue
+            if opcode == 0x0 and frag_op is not None:
+                frags.extend(payload)
+                if len(frags) > MAX_WS_FRAME:
+                    raise WSClose(1009, "message too large")
+                if fin:
+                    return frag_op, bytes(frags)
+                continue
+            raise WSClose(1003, f"unsupported opcode {opcode}")
+
+
+# ---------------------------------------------------------------------------
+# Reattachable PTY sessions
+# ---------------------------------------------------------------------------
+
+class PTYSession:
+    def __init__(self, sid: str, cols: int, rows: int, cwd: str, user_req: str, shell: str, env_extra: dict):
+        self.sid = sid
+        self.cols = max(20, min(500, int(cols or 80)))
+        self.rows = max(5, min(300, int(rows or 24)))
+        self.cwd = cwd if cwd and os.path.isdir(cwd) else default_workspace_dir()
+        self.user_req = user_req or "auto"
+        self.shell = shell if shell in ("/bin/bash", "/bin/sh", "/bin/zsh", "/usr/bin/fish") else "/bin/bash"
+        if not os.path.exists(self.shell):
+            self.shell = "/bin/sh"
+        self.env_extra = {str(k): str(v) for k, v in (env_extra or {}).items()
+                          if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", str(k)) and k not in ("LD_PRELOAD", "LD_LIBRARY_PATH")}
+        self.lock = threading.Lock()
+        self.clients = set()
+        self.replay = bytearray()
+        self.exit_code = None
+        self.created = now()
+        self.last_client_detach = None
+        self.master_fd = None
+        self.pid = None
+        self.actual_uid = None
+        self.actual_user = None
+        self._spawn()
+
+    def _resolve_launch(self, run_cwd: str = ""):
+        """Return (argv, demote_user_tuple_or_None). Login profiles are sourced, then cwd restored
+        because `bash -l` otherwise always cd's to $HOME instead of /workspace/project."""
+        want = self.user_req
+        cur_uid = os.geteuid()
+        cur_user = pwd.getpwuid(os.getuid()).pw_name
+        login_argv = [self.shell, "-l"]
+        if run_cwd and run_cwd != os.path.expanduser("~"):
+            login_argv = [self.shell, "-l", "-c", 'cd -- "$1" 2>/dev/null || true; exec "$0" -i', self.shell, run_cwd]
+        if want in ("auto", "", cur_user):
+            return login_argv, None
+        target_uid = 0 if want == "root" else None
+        if target_uid is None:
+            try:
+                target_uid = pwd.getpwnam(want).pw_uid
+            except KeyError:
+                return login_argv, None
+        if target_uid == cur_uid:
+            return login_argv, None
+        if cur_uid == 0:
+            pw = pwd.getpwuid(target_uid)
+            return [self.shell, "-l"], (pw.pw_uid, pw.pw_gid, pw.pw_name, pw.pw_dir)
+        if target_uid == 0 and STATE.sudo_ok():
+            # `sudo -n -H -s` gives a real root login shell iff NOPASSWD permits it.
+            return ["sudo", "-n", "-H", self.shell, "-l"], None
+        if target_uid != 0 and STATE.sudo_ok():
+            return ["sudo", "-n", "-H", "-u", want, self.shell, "-l"], None
+        # Cannot elevate: fall back honestly to current user; controller probes uid.
+        return login_argv, None
+
+    def _spawn(self):
+        master, slave = os.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", self.rows, self.cols, 0, 0))
+        if self.user_req not in ("auto", "", pwd.getpwuid(os.getuid()).pw_name) and cur_is_root():
+            try:
+                demote_pw = pwd.getpwnam(self.user_req if self.user_req != "root" else "root")
+                run_cwd = demote_pw.pw_dir
+            except KeyError:
+                run_cwd = self.cwd if os.path.isdir(self.cwd) else default_workspace_dir()
+        else:
+            run_cwd = self.cwd if os.path.isdir(self.cwd) else default_workspace_dir()
+        argv, demote = self._resolve_launch(run_cwd)
+        if demote:
+            run_cwd = demote[3]
+
+        env = dict(os.environ)
+        env["TERM"] = env.get("TERM") if env.get("TERM", "").startswith("xterm") else "xterm-256color"
+        env["COLORTERM"] = "truecolor"
+        env["VOIDLINK_SANDBOX"] = "1"
+        env.pop("BASH_ENV", None)
+        env.update(self.env_extra)
+        if demote:
+            env["HOME"] = demote[3]
+            env["USER"] = demote[2]
+            env["LOGNAME"] = demote[2]
+
+        def preexec():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+            if demote:
+                uid, gid, uname, _home = demote
+                os.initgroups(uname, gid)
+                os.setgid(gid)
+                os.setuid(uid)
+
+        try:
+            proc = subprocess.Popen(
+                argv, stdin=slave, stdout=slave, stderr=slave,
+                cwd=run_cwd, env=env, preexec_fn=preexec, close_fds=True,
+            )
+        except Exception:
+            os.close(master)
+            os.close(slave)
+            raise
+        finally:
+            try:
+                os.close(slave)
+            except OSError:
+                pass
+
+        self.pid = proc.pid
+        self.proc = proc
+        self.master_fd = master
+        os.set_blocking(master, False)
+        if demote:
+            self.actual_uid, self.actual_user = demote[0], demote[2]
+        else:
+            self.actual_uid = os.getuid()
+            try:
+                self.actual_user = pwd.getpwuid(self.actual_uid).pw_name
+            except KeyError:
+                self.actual_user = str(self.actual_uid)
+
+        threading.Thread(target=self._reader, name=f"pty-read-{self.sid[:8]}", daemon=True).start()
+        threading.Thread(target=self._waiter, name=f"pty-wait-{self.sid[:8]}", daemon=True).start()
+
+    def _reader(self):
+        fd = self.master_fd
+        while True:
+            try:
+                r, _, _ = select.select([fd], [], [], 0.25)
+                if not r:
+                    if self.exit_code is not None and self.client_count() == 0:
+                        return
+                    continue
+                data = os.read(fd, 32768)
+                if not data:
+                    return
+            except OSError as exc:
+                if exc.errno in (errno.EIO, errno.EBADF):
+                    return
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                    continue
+                return
+            with self.lock:
+                if self.clients:
+                    STATE.touch()
+                self.replay.extend(data)
+                if len(self.replay) > REPLAY_BYTES:
+                    del self.replay[: len(self.replay) - REPLAY_BYTES]
+                clients = list(self.clients)
+            for ws in clients:
+                if not ws.send_binary(data):
+                    self.detach(ws)
+
+    def _waiter(self):
+        try:
+            rc = self.proc.wait()
+        except Exception:
+            rc = -1
+        code = rc if rc >= 0 else 128 - rc
+        # Drain remaining PTY output briefly.
+        time.sleep(0.05)
+        try:
+            while True:
+                chunk = os.read(self.master_fd, 32768)
+                if not chunk:
+                    break
+                with self.lock:
+                    self.replay.extend(chunk)
+                    if len(self.replay) > REPLAY_BYTES:
+                        del self.replay[: len(self.replay) - REPLAY_BYTES]
+                    clients = list(self.clients)
+                for ws in clients:
+                    ws.send_binary(chunk)
+        except OSError:
+            pass
+        self.exit_code = code
+        with self.lock:
+            clients = list(self.clients)
+        for ws in clients:
+            ws.send_close(1000, f"exit:{code}")
+            self.detach(ws)
+        try:
+            os.close(self.master_fd)
+        except OSError:
+            pass
+
+    def foreground_pgid(self):
+        if self.master_fd is None or self.exit_code is not None:
+            return None
+        try:
+            return os.tcgetpgrp(self.master_fd)
+        except OSError:
+            return None
+
+    def attach(self, ws: WebSocket, cols=None, rows=None, replay=True):
+        with self.lock:
+            self.clients.add(ws)
+            self.last_client_detach = None
+            snapshot = bytes(self.replay) if replay else b""
+        if cols and rows:
+            self.resize(cols, rows)
+        if snapshot:
+            ws.send_binary(snapshot)
+
+    def meta(self) -> dict:
+        return {
+            "id": self.sid, "pid": self.pid,
+            "actual_uid": self.actual_uid, "actual_user": self.actual_user,
+            "exited": self.exit_code is not None, "exit_code": self.exit_code,
+            "clients": self.client_count(), "replay_bytes": len(self.replay),
+        }
+
+    def detach(self, ws: WebSocket):
+        with self.lock:
+            self.clients.discard(ws)
+            if not self.clients and self.exit_code is None:
+                self.last_client_detach = now()
+
+    def client_count(self) -> int:
+        with self.lock:
+            return len(self.clients)
+
+    def write(self, data: bytes):
+        if self.exit_code is not None or self.master_fd is None:
+            return
+        STATE.touch()
+        view = memoryview(data)
+        while view:
+            try:
+                n = os.write(self.master_fd, view)
+                view = view[n:]
+            except BlockingIOError:
+                select.select([], [self.master_fd], [], 0.2)
+            except OSError:
+                return
+
+    def resize(self, cols: int, rows: int):
+        try:
+            cols = max(20, min(500, int(cols)))
+            rows = max(5, min(300, int(rows)))
+        except (TypeError, ValueError):
+            return
+        self.cols, self.rows = cols, rows
+        if self.master_fd is None or self.exit_code is not None:
+            return
+        try:
+            fcntl.ioctl(self.master_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+            fg = self.foreground_pgid()
+            if fg and fg > 0:
+                os.killpg(fg, signal.SIGWINCH)
+        except OSError:
+            pass
+
+    def signal_fg(self, sig_name: str):
+        sigs = {"INT": signal.SIGINT, "TSTP": signal.SIGTSTP, "QUIT": signal.SIGQUIT, "HUP": signal.SIGHUP}
+        sig = sigs.get(sig_name)
+        fg = self.foreground_pgid()
+        if sig and fg and fg > 0:
+            try:
+                os.killpg(fg, sig)
+            except OSError:
+                pass
+
+    def terminate(self):
+        try:
+            os.killpg(self.pid, signal.SIGHUP)
+        except OSError:
+            pass
+        try:
+            self.proc.terminate()
+        except OSError:
+            pass
+
+
+def reap_loop():
+    while True:
+        time.sleep(30)
+        try:
+            t = now()
+            with STATE.lock:
+                sessions = list(STATE.pty_sessions.values())
+            for s in sessions:
+                if s.exit_code is not None and s.client_count() == 0:
+                    if t - (s.last_client_detach or s.created) > PTY_EXITED_TTL:
+                        with STATE.lock:
+                            STATE.pty_sessions.pop(s.sid, None)
+                    continue
+                if s.client_count() == 0 and s.last_client_detach:
+                    fg = s.foreground_pgid()
+                    # NEVER kill a detached PTY that has a foreground command running!
+                    if (not fg or fg == s.pid) and (t - s.last_client_detach > PTY_ORPHAN_IDLE_TTL):
+                        s.terminate()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# In-sandbox sshd provisioning (loopback only; reached via /ws/tunnel)
+# ---------------------------------------------------------------------------
+
+def find_sftp_server() -> str:
+    for p in (
+        "/usr/lib/openssh/sftp-server", "/usr/lib/ssh/sftp-server",
+        "/usr/libexec/openssh/sftp-server", "/usr/libexec/sftp-server",
+        shutil.which("sftp-server") or "",
+    ):
+        if p and os.path.exists(p):
+            return p
+    return "internal-sftp"
+
+
+def ensure_authorized_key(target_home: str, target_user: str, pubkey: str, use_sudo: bool) -> bool:
+    pubkey = pubkey.strip()
+    if not pubkey.startswith("ssh-ed25519 ") and not pubkey.startswith("ssh-rsa "):
+        return False
+    key_body = " ".join(pubkey.split()[:2])
+    ssh_dir = os.path.join(target_home, ".ssh")
+    auth_path = os.path.join(ssh_dir, "authorized_keys")
+
+    if not use_sudo:
+        os.makedirs(ssh_dir, mode=0o700, exist_ok=True)
+        os.chmod(ssh_dir, 0o700)
+        existing = read_text(auth_path)
+        lines = [ln for ln in existing.splitlines() if ln.strip()]
+        if not any(" ".join(ln.split()[:2]) == key_body for ln in lines if ln.startswith(("ssh-", "ecdsa-"))):
+            lines.append(pubkey)
+            fd = os.open(auth_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+        os.chmod(auth_path, 0o600)
+        try:
+            pw = pwd.getpwnam(target_user)
+            os.chown(ssh_dir, pw.pw_uid, pw.pw_gid)
+            os.chown(auth_path, pw.pw_uid, pw.pw_gid)
+        except (KeyError, PermissionError):
+            pass
+        return True
+
+    # Root (or other user) install via sudo python3 one-liner reading key from env (not argv).
+    script = (
+        "import os,sys\n"
+        "h=sys.argv[1]; kb=os.environ['VL_PUBKEY_BODY']; pk=os.environ['VL_PUBKEY']\n"
+        "d=os.path.join(h,'.ssh'); os.makedirs(d,mode=0o700,exist_ok=True); os.chmod(d,0o700)\n"
+        "p=os.path.join(d,'authorized_keys')\n"
+        "lines=open(p).read().splitlines() if os.path.exists(p) else []\n"
+        "if not any(' '.join(l.split()[:2])==kb for l in lines if l.startswith(('ssh-','ecdsa-'))): lines.append(pk)\n"
+        "fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)\n"
+        "os.write(fd, ('\\n'.join(lines)+'\\n').encode()); os.close(fd); os.chmod(p,0o600)\n"
+    )
+    env = dict(os.environ, VL_PUBKEY=pubkey, VL_PUBKEY_BODY=key_body)
+    rc = subprocess.run(
+        ["sudo", "-n", sys.executable, "-c", script, target_home],
+        env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+    ).returncode
+    return rc == 0
+
+
+
+def find_sshd_session() -> str:
+    """OpenSSH >= 9.8 splits per-connection handling into sshd-session."""
+    for p in (
+        "/usr/lib/openssh/sshd-session",
+        "/usr/libexec/openssh/sshd-session",
+        "/usr/libexec/sshd-session",
+        "/usr/lib/ssh/sshd-session",
+        shutil.which("sshd-session") or "",
+    ):
+        if p and os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return ""
+
+
+def sshd_major_minor(sshd_bin: str):
+    try:
+        pr = subprocess.run(
+            [sshd_bin, "-V"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5
+        )
+        txt = (pr.stderr + pr.stdout).decode("utf-8", "replace")
+        m = re.search(r"OpenSSH_(\d+)\.(\d+)", txt)
+        if m:
+            return int(m.group(1)), int(m.group(2))
+    except Exception:
+        pass
+    return (0, 0)
+
+
+def _sshd_cmdline_is_ours(raw: bytes, cfg_path: str) -> bool:
+    """True only when /proc/<pid>/cmdline proves sshd runs OUR exact sshd_config.
+
+    OpenSSH rewrites the whole argv block into a single proctitle on the listener:
+      b'sshd: /usr/sbin/sshd -f <cfg> [listener] 0 of 10-100 startups\\x00'
+    Per-session children ('sshd: user [priv]', 'sshd: user@pts/0', 'sshd: [net]')
+    never carry '[listener]' or '-f <cfg>'. Whitespace boundaries on <cfg> prevent
+    prefix lookalikes (e.g. sshd_config.evil) from matching.
+    """
+    if not raw or not cfg_path:
+        return False
+    parts = [p for p in raw.split(b"\0") if p]
+    if not parts:
+        return False
+    cfg_b = os.path.abspath(cfg_path).encode("utf-8", "surrogateescape")
+    head = parts[0]
+    if head.startswith(b"sshd: "):
+        if b"[listener]" not in head:
+            return False
+        return re.search(rb"(?:^|\s)-f\s+" + re.escape(cfg_b) + rb"(?=\s|$)", head) is not None
+    if os.path.basename(head.decode("utf-8", "replace")) not in ("sshd", "sshd-session"):
+        return False
+    return cfg_b in parts
+
+
+def pid_runs_our_sshd(pid: int, cfg_path: str) -> bool:
+    if pid <= 1 or not os.path.exists(f"/proc/{pid}"):
+        return False
+    try:
+        raw = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    return _sshd_cmdline_is_ours(raw, cfg_path)
+
+
+def stop_managed_sshd(state_dir: str | None = None) -> None:
+    """Stop ONLY the sshd listener recorded in our 0700 ssh dir and proven via /proc cmdline."""
+    sd = state_dir or (STATE.state_dir if STATE else "")
+    if not sd:
+        return
+    ssh_dir = os.path.join(sd, "ssh")
+    pid_file = os.path.join(ssh_dir, "sshd.pid")
+    cfg_path = os.path.join(ssh_dir, "sshd_config")
+    raw_pid = read_text(pid_file).strip()
+    if not raw_pid.isdigit():
+        return
+    pid = int(raw_pid)
+    if not pid_runs_our_sshd(pid, cfg_path):
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+        return
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        pass
+    except OSError:
+        return
+    # Root-owned listener from the sudo fallback: signal only AFTER cmdline verification.
+    if shutil.which("sudo"):
+        try:
+            subprocess.run(
+                ["sudo", "-n", "kill", "-TERM", str(pid)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+            )
+        except OSError:
+            pass
+
+
+def ensure_sshd(body: dict) -> dict:
+    sshd_bin = None
+    for cand in ("/usr/sbin/sshd", "/usr/local/sbin/sshd", shutil.which("sshd") or ""):
+        if cand and os.path.exists(cand):
+            sshd_bin = cand
+            break
+    if sshd_bin:
+        ver = sshd_major_minor(sshd_bin)
+        if ver >= (9, 8) and not find_sshd_session():
+            return {
+                "enabled": False,
+                "available": False,
+                "reason": f"OpenSSH {ver[0]}.{ver[1]}+ requires sshd-session helper (/usr/lib/openssh/sshd-session), not found",
+            }
+    pubkey = str(body.get("pubkey") or "").strip()
+    want_root = bool(body.get("root", False))
+    auto_install = bool(body.get("install", False))
+
+    if not sshd_bin:
+        if auto_install and STATE.sudo_ok() and shutil.which("apt-get"):
+            subprocess.run(
+                ["sudo", "-n", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update", "-qq"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180,
+            )
+            subprocess.run(
+                ["sudo", "-n", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "-qq", "openssh-server"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300,
+            )
+            for cand in ("/usr/sbin/sshd", "/usr/local/sbin/sshd", shutil.which("sshd") or ""):
+                if cand and os.path.exists(cand):
+                    sshd_bin = cand
+                    break
+        if not sshd_bin:
+            return {
+                "enabled": False, "available": False,
+                "reason": "openssh-server not installed in sandbox; PTY & streaming file API remain available",
+                "install_hint": "sudo apt-get update && sudo apt-get install -y openssh-server",
+            }
+
+    if not shutil.which("ssh-keygen"):
+        return {"enabled": False, "available": False, "reason": "ssh-keygen missing inside sandbox"}
+
+    try:
+        cur_user = pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        cur_user = str(os.getuid())
+    ssh_dir = os.path.join(STATE.state_dir, "ssh")
+    os.makedirs(ssh_dir, mode=0o700, exist_ok=True)
+    host_key = os.path.join(ssh_dir, "ssh_host_ed25519_key")
+    if not os.path.exists(host_key):
+        subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "voidlink-sandbox-host", "-f", host_key],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
+        )
+        os.chmod(host_key, 0o600)
+
+    user_home = os.path.realpath(os.path.expanduser("~"))
+    pw_home = user_home
+    try:
+        pw_home = os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:
+        pass
+    home_mismatch = user_home != pw_home
+    strict_modes = True
+    if home_mismatch:
+        # OpenSSH StrictModes walks every ancestor of AuthorizedKeysFile up to '/'.
+        # Homes under world-writable parents (/tmp/... in test harnesses or custom containers)
+        # are rejected by sshd even with 0700/0600 leaf perms.
+        anc = user_home
+        while anc and anc != "/":
+            try:
+                st_m = os.stat(anc).st_mode & 0o777
+            except OSError:
+                st_m = 0
+            if st_m & 0o022:
+                strict_modes = False
+                break
+            anc = os.path.dirname(anc)
+    if pubkey:
+        ensure_authorized_key(user_home, cur_user, pubkey, use_sudo=False)
+    root_ssh = False
+    if want_root and pubkey and STATE.sudo_ok():
+        if os.geteuid() == 0:
+            root_home = pwd.getpwnam("root").pw_dir
+            root_ssh = ensure_authorized_key(root_home, "root", pubkey, use_sudo=False)
+        else:
+            try:
+                root_home = pwd.getpwnam("root").pw_dir
+            except KeyError:
+                root_home = "/root"
+            root_ssh = ensure_authorized_key(root_home, "root", pubkey, use_sudo=True)
+
+    requested_port = int(body.get("port") or (22 if os.geteuid() == 0 else 22022))
+    chosen_port = None
+    pid_file = os.path.join(ssh_dir, "sshd.pid")
+    cfg_path = os.path.join(ssh_dir, "sshd_config")
+
+    # Reuse already-running managed sshd ONLY if its cmdline proves it runs OUR sshd_config.
+    # Never adopt an arbitrary listener that merely answers SSH-2.0- on a remembered port.
+    existing_pid = read_text(pid_file).strip()
+    if existing_pid.isdigit() and pid_runs_our_sshd(int(existing_pid), cfg_path):
+        cfg_existing = read_text(cfg_path)
+        m = re.search(r"^Port\s+(\d+)", cfg_existing, re.M)
+        if m:
+            p = int(m.group(1))
+            if probe_ssh_banner(p):
+                chosen_port = p
+
+    if chosen_port is None:
+        scan_order = []
+        for p in [requested_port] + list(range(22022, 22122)) + [2222]:
+            if p not in scan_order:
+                scan_order.append(p)
+        for p in scan_order:
+            if 1 <= p <= 65535 and port_free(p):
+                chosen_port = p
+                break
+        if chosen_port is None:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tmp_s:
+                tmp_s.bind(("127.0.0.1", 0))
+                chosen_port = tmp_s.getsockname()[1]
+
+        sftp_path = find_sftp_server()
+        run_sshd = os.path.join(STATE.state_dir, "run_sshd")
+        os.makedirs(run_sshd, mode=0o700, exist_ok=True)
+        cfg = os.path.join(ssh_dir, "sshd_config")
+        use_pam = "yes" if (os.geteuid() == 0 and os.path.exists("/etc/pam.d/sshd")) else "no"
+        cfg_text = f"""Port {chosen_port}
+ListenAddress 127.0.0.1
+AddressFamily inet
+HostKey {host_key}
+PidFile {pid_file}
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+ChallengeResponseAuthentication no
+PermitRootLogin prohibit-password
+StrictModes {'yes' if strict_modes else 'no'}
+AuthorizedKeysFile .ssh/authorized_keys{(' ' + os.path.join(user_home, '.ssh', 'authorized_keys')) if home_mismatch else ''}
+UsePAM {use_pam}
+AllowTcpForwarding local
+AllowAgentForwarding no
+X11Forwarding no
+PrintMotd no
+AcceptEnv LANG LC_* TERM COLORTERM VOIDLINK_*
+Subsystem sftp {sftp_path}
+LogLevel ERROR
+"""
+        with open(cfg, "w", encoding="utf-8") as fh:
+            fh.write(cfg_text)
+        os.chmod(cfg, 0o600)
+
+        if os.geteuid() == 0:
+            os.makedirs("/run/sshd", mode=0o755, exist_ok=True)
+        # Unprivileged sshd requires absolute paths and no privileged separation dir issues.
+        check = subprocess.run(
+            [sshd_bin, "-t", "-f", cfg], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10
+        )
+        if check.returncode != 0:
+            err = check.stderr.decode("utf-8", "replace")[:300]
+            # Retry as root via sudo if privilege separation / host key perms blocked unprivileged mode.
+            if os.geteuid() != 0 and STATE.sudo_ok():
+                check2 = subprocess.run(
+                    ["sudo", "-n", sshd_bin, "-t", "-f", cfg], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10
+                )
+                if check2.returncode != 0:
+                    return {"enabled": False, "available": True, "reason": f"sshd -t failed: {err}"}
+                subprocess.run(["sudo", "-n", sshd_bin, "-f", cfg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+            else:
+                return {"enabled": False, "available": True, "reason": f"sshd -t failed: {err}"}
+        else:
+            subprocess.Popen([sshd_bin, "-f", cfg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        ok_banner = False
+        for _ in range(20):
+            if probe_ssh_banner(chosen_port):
+                ok_banner = True
+                break
+            time.sleep(0.15)
+        if not ok_banner:
+            return {"enabled": False, "available": True, "reason": "sshd started but loopback SSH banner probe failed"}
+
+    fp = ""
+    host_pub = read_text(host_key + ".pub").strip()
+    try:
+        out = subprocess.run(
+            ["ssh-keygen", "-lf", host_key + ".pub"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
+        ).stdout.decode("utf-8", "replace").strip()
+        parts = out.split()
+        if len(parts) >= 2:
+            fp = parts[1]
+    except Exception:
+        pass
+
+    info = {
+        "enabled": True, "available": True, "port": chosen_port,
+        "user": cur_user, "root_ssh": root_ssh, "fingerprint": fp,
+        "host_pubkey": host_pub,
+    }
+    STATE.ssh_info = info
+    return info
+
+
+def port_free(port: int) -> bool:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def probe_ssh_banner(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1.0) as s:
+            s.settimeout(1.0)
+            banner = s.recv(64)
+            return banner.startswith(b"SSH-2.0-")
+    except OSError:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Vault jobs (restic / rclone executed IN the sandbox — data never transits phone)
+# ---------------------------------------------------------------------------
+
+class VaultJob:
+    def __init__(self, argv, env_extra, cwd=None, fd_secrets=None, stdin_bytes=None):
+        self.job_id = hashlib.sha256(os.urandom(24)).hexdigest()[:16]
+        self.started = now()
+        self.ended = None
+        self.exit_code = None
+        self.running = True
+        self.lines = collections.deque(maxlen=400)
+        self.seq = 0
+        self.lock = threading.Lock()
+        safe_env = dict(os.environ)
+        for k, v in (env_extra or {}).items():
+            if re.match(r"^[A-Z0-9_]+$", str(k)):
+                safe_env[str(k)] = str(v)
+        self.log(f"job {self.job_id} started: {argv[0]}")
+        # fd_secrets: {target_fd: bytes} passed via inherited pipes — never argv or env.
+        fd_secrets = fd_secrets or {}
+        pipes = {}
+        pass_fds = []
+        preexec = None
+        if fd_secrets:
+            for target_fd in sorted(fd_secrets):
+                r_fd, w_fd = os.pipe()
+                pipes[target_fd] = (r_fd, w_fd)
+                pass_fds.append(r_fd)
+
+            def preexec():
+                for tfd, (rf, _wf) in pipes.items():
+                    if rf != tfd:
+                        os.dup2(rf, tfd)
+
+        try:
+            self.proc = subprocess.Popen(
+                argv, cwd=cwd if cwd and os.path.isdir(cwd) else None, env=safe_env,
+                stdin=(subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL),
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                start_new_session=True, pass_fds=tuple(pass_fds) + tuple(pipes.keys()), preexec_fn=preexec,
+            )
+            if stdin_bytes is not None:
+                try:
+                    self.proc.stdin.write(stdin_bytes)
+                    self.proc.stdin.close()
+                except (OSError, BrokenPipeError):
+                    pass
+            for tfd, (rf, wf) in pipes.items():
+                os.close(rf)
+                data = fd_secrets[tfd]
+                try:
+                    os.write(wf, data if data.endswith(b"\n") else data + b"\n")
+                finally:
+                    os.close(wf)
+        except Exception as exc:
+            for rf, wf in pipes.values():
+                for fd in (rf, wf):
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            self.running = False
+            self.exit_code = 127
+            self.ended = now()
+            self.log(f"failed to launch: {exc}")
+            return
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def log(self, line: str):
+        line = re.sub(r"sk-[A-Za-z0-9_-]+", "[REDACTED]", line)
+        with self.lock:
+            self.seq += 1
+            self.lines.append((self.seq, now(), line.rstrip("\r\n")))
+
+    def _run(self):
+        try:
+            for raw in self.proc.stdout:
+                text = raw.decode("utf-8", "replace").replace("\r", "\n")
+                for line in text.splitlines():
+                    if line.strip():
+                        self.log(line)
+        finally:
+            rc = self.proc.wait()
+            self.exit_code = rc
+            self.running = False
+            self.ended = now()
+            self.log(f"exit={rc} duration={self.ended - self.started:.1f}s")
+
+    def cancel(self):
+        if self.running:
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+
+    def snapshot(self, since: int = 0):
+        with self.lock:
+            rows = [(seq, iso(ts), line) for seq, ts, line in self.lines if seq > since]
+            last_seq = self.seq
+        return {
+            "id": self.job_id, "running": self.running, "exit_code": self.exit_code,
+            "started": iso(self.started), "ended": iso(self.ended) if self.ended else None,
+            "seq": last_seq, "lines": rows,
+        }
+
+
+VAULT_ALLOWED_BINS = {"restic", "rclone"}
+
+BACKUP_DEFAULT_PATHS = ["/home", "/workspace", "/etc", "/usr/local", "/opt", "/var/spool/cron", "/root"]
+BACKUP_DEFAULT_EXCLUDES = [
+    "/workspace/.git/objects/pack/tmp_*",
+    "/home/*/.cache/pip", "/home/*/.cache/uv", "/home/*/.npm/_cacache",
+    "/home/*/.local/share/Trash", "/dev/shm", "/tmp",
+    "/opt/voidlink/kali/rootfs/var/cache", "/opt/voidlink/kali/rootfs/tmp",
+    "/proc", "/sys", "/dev", "/run",
+]
+
+
+def build_machine_manifest(manifest_dir: str) -> None:
+    os.makedirs(manifest_dir, mode=0o700, exist_ok=True)
+    cmds = {
+        "dpkg-selections.txt": ["dpkg", "--get-selections"],
+        "apt-manual.txt": ["apt-mark", "showmanual"],
+        "pip-freeze.txt": [sys.executable, "-m", "pip", "freeze"],
+        "npm-global.txt": ["npm", "ls", "-g", "--depth=0"],
+        "systemd-enabled.txt": ["systemctl", "list-unit-files", "--state=enabled", "--no-pager"],
+        "crontab.txt": ["crontab", "-l"],
+        "processes.txt": ["ps", "-eo", "user,pid,ppid,etimes,comm"],
+        "mounts.txt": ["findmnt", "-rn", "-o", "TARGET,SOURCE,FSTYPE"],
+    }
+    meta = {
+        "created_at": iso(now()),
+        "hostname": socket.gethostname(),
+        "uid": os.getuid(),
+        "os_pretty": os_pretty(),
+        "kernel": os.uname().release,
+        "arch": os.uname().machine,
+        "agent_version": AGENT_VERSION,
+    }
+    pathlib.Path(manifest_dir, "machine.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    for name, cmd in cmds.items():
+        if not shutil.which(cmd[0]):
+            continue
+        try:
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
+            pathlib.Path(manifest_dir, name).write_bytes(res.stdout)
+        except Exception:
+            pass
+    for src, dst in (("/etc/passwd", "passwd.txt"), ("/etc/group", "group.txt"), ("/etc/os-release", "os-release.txt")):
+        try:
+            shutil.copyfile(src, os.path.join(manifest_dir, dst))
+        except OSError:
+            pass
+
+
+def shlex_quote(val: str) -> str:
+    import shlex
+    return shlex.quote(val)
+
+
+def start_archive_job(body: dict):
+    """Encrypted full-machine archive streamed directly sandbox <-> HTTPS endpoint.
+    fd 3 = passphrase, fd 4 = URL, fd 5 = curl config (optional auth header), fd 6 = HMAC key.
+    `__run_pipeline` reads a JSON envelope on stdin (fd 0, preserved across `sudo -n`) and
+    materializes secrets on duplicated fds >=20 then 3..6 — never argv or exported env.
+    """
+    op = str(body.get("op") or "backup")
+    url = str(body.get("url") or "").strip()
+    password = str(body.get("password") or "")
+    if not url.startswith("https://") and not (
+        url.startswith("http://127.0.0.1:") or url.startswith("http://localhost:")
+    ):
+        return None, "archive URL must be https:// (or loopback for tests)"
+    if op in ("backup", "restore") and len(password) < 8:
+        return None, "vault passphrase must be at least 8 characters"
+    use_gpg = bool(shutil.which("gpg"))
+    need = ["tar", "curl"] + ([] if use_gpg else ["openssl"])
+    missing = [b for b in need if not shutil.which(b)]
+    if missing and op in ("backup", "restore"):
+        return None, "missing in-sandbox tools: " + ",".join(missing)
+    self_py = os.path.abspath(__file__)
+
+    auth_header = str(body.get("auth_header") or "")
+    paths = body.get("paths") if isinstance(body.get("paths"), list) else BACKUP_DEFAULT_PATHS
+    excludes = body.get("excludes") if isinstance(body.get("excludes"), list) else BACKUP_DEFAULT_EXCLUDES
+    use_sudo = bool(body.get("root", False)) and os.geteuid() != 0 and STATE.sudo_ok()
+    fd_secrets = {4: url.encode("utf-8")}
+    if auth_header:
+        clean_hdr = auth_header.replace('"', "").replace("\r", "").replace("\n", "")
+        fd_secrets[5] = f'header = "{clean_hdr}"\n'.encode("utf-8")
+    curl_cfg_arg = "-K /dev/fd/5" if 5 in fd_secrets else ""
+
+    if op == "probe":
+        # Range GET (1 byte) works with S3 presigned GET URLs & WebDAV; HEAD (-I) fails on S3
+        # because presigned signatures bind the HTTP method. Use __run_pipeline (never sudo -C).
+        pipeline = (
+            f'curl -fsSL -r 0-0 -o /dev/null --connect-timeout 10 --max-time 30 {curl_cfg_arg} "$(cat /dev/fd/4)"\n'
+        )
+        envelope = {
+            "pipeline": pipeline,
+            "secrets": {str(k): v.decode("utf-8") for k, v in fd_secrets.items()},
+        }
+        runner = [sys.executable, os.path.abspath(__file__), "__run_pipeline"]
+        argv = ["sudo", "-n"] + runner if use_sudo else runner
+        return VaultJob(argv, {}, stdin_bytes=json.dumps(envelope).encode("utf-8")), None
+
+    fd_secrets[3] = password.encode("utf-8")
+    if not use_gpg:
+        fd_secrets[6] = password.encode("utf-8")
+    if use_gpg:
+        enc_pipe = (
+            "gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3"
+            " --symmetric --cipher-algo AES256 --s2k-digest-algo SHA512 --s2k-count 65011712"
+        )
+        dec_pipe = "gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3 --decrypt"
+    else:
+        seal_cmd = f"{shlex_quote(sys.executable)} {shlex_quote(self_py)}"
+        enc_pipe = (
+            "openssl enc -aes-256-cbc -salt -pbkdf2 -iter 600000 -md sha256 -pass fd:3"
+            f" | {seal_cmd} __seal 6"
+        )
+        dec_pipe = (
+            f"{seal_cmd} __unseal 6"
+            " | openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -pass fd:3"
+        )
+    if op == "backup":
+        existing = [p for p in paths if isinstance(p, str) and p.startswith("/") and os.path.exists(p)]
+        if not existing:
+            return None, "no backup paths exist in sandbox"
+        mdir = os.path.join(STATE.state_dir, "manifest_files")
+        shutil.rmtree(mdir, ignore_errors=True)
+        build_machine_manifest(mdir)
+
+        tar_args = ["tar", "--numeric-owner", "--ignore-failed-read", "--warning=no-file-changed", "-czpf", "-"]
+        state_rel = STATE.state_dir.lstrip("/")
+        for ex in excludes:
+            if isinstance(ex, str) and ex.startswith("/") and ex not in ("/dev/shm", "/tmp"):
+                tar_args.append("--exclude=" + ex.lstrip("/"))
+        tar_args += [
+            f"--exclude={state_rel}/ssh",
+            f"--exclude={state_rel}/token",
+            f"--exclude={state_rel}/agent.log",
+        ]
+        tar_args += ["-C", "/"] + [p.lstrip("/") for p in existing] + [mdir.lstrip("/")]
+        # Spool ciphertext to a 0600 temp file (RAM tmpfs /dev/shm when available) before PUT so
+        # curl sends an exact Content-Length instead of Transfer-Encoding: chunked (S3 presigned PUT
+        # rejects chunked bodies, and naive sinks deadlock on Expect: 100-continue). Never touches phone.
+        spool_dir = shlex_quote(STATE.state_dir)
+        pipeline = (
+            "set -o pipefail\n"
+            "URL=$(cat /dev/fd/4)\n"
+            f"SPOOL=$(mktemp /dev/shm/.vl-arch-XXXXXXXX 2>/dev/null || mktemp {spool_dir}/.vl-arch-XXXXXXXX) || exit 1\n"
+            "chmod 600 \"$SPOOL\"\n"
+            "trap 'rm -f -- \"$SPOOL\"' EXIT INT TERM HUP\n"
+            "{ " + " ".join(shlex_quote(a) for a in tar_args)
+            + " 2> >(grep -v -E 'file changed as we read it|socket ignored' >&2 || true)"
+            + "; } | " + enc_pipe + " > \"$SPOOL\" || exit $?\n"
+            + f"curl -fSsS --connect-timeout 15 --max-time 7200 -T \"$SPOOL\" {curl_cfg_arg}"
+            + " -o /dev/null -w 'HTTP %{http_code}\\n' \"$URL\"\n"
+        )
+    elif op == "restore":
+        target = str(body.get("target") or "/")
+        if target != "/" and not os.path.isabs(target):
+            return None, "restore target must be absolute"
+        os.makedirs(target, exist_ok=True)
+        pipeline = (
+            "set -o pipefail\n"
+            "URL=$(cat /dev/fd/4)\n"
+            f"curl -fSsSL --connect-timeout 15 --max-time 7200 {curl_cfg_arg} \"$URL\""
+            " | " + dec_pipe +
+            f" | tar --numeric-owner -xzpf - -C {shlex_quote(target)}\n"
+        )
+    else:
+        return None, "op must be backup|restore|probe"
+
+    envelope = {
+        "pipeline": pipeline,
+        "secrets": {str(k): v.decode("utf-8") for k, v in fd_secrets.items()},
+    }
+    runner = [sys.executable, os.path.abspath(__file__), "__run_pipeline"]
+    argv = ["sudo", "-n"] + runner if use_sudo else runner
+    return VaultJob(argv, {}, stdin_bytes=json.dumps(envelope).encode("utf-8")), None
+
+
+def resolve_vault_bin(name: str):
+    if name not in VAULT_ALLOWED_BINS:
+        return None
+    for p in (os.path.expanduser(f"~/.local/bin/{name}"), shutil.which(name) or "", f"/usr/local/bin/{name}", f"/usr/bin/{name}"):
+        if p and os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
+
+
+# ---------------------------------------------------------------------------
+# WebSocket application handlers
+# ---------------------------------------------------------------------------
+
+def get_or_open_pty(body: dict) -> dict:
+    sid = str(body.get("id") or "").strip()
+    if sid and not re.match(r"^[A-Za-z0-9_-]{1,64}$", sid):
+        raise ValueError("invalid pty id")
+    if not sid:
+        sid = hashlib.sha256(os.urandom(16)).hexdigest()[:20]
+    try:
+        cols = max(20, min(500, int(body.get("cols") or 80)))
+        rows = max(5, min(300, int(body.get("rows") or 24)))
+    except (TypeError, ValueError):
+        cols, rows = 80, 24
+    attach_only = bool(body.get("attach_only", False))
+    with STATE.lock:
+        sess = STATE.pty_sessions.get(sid)
+        if sess is not None and sess.exit_code is not None and not body.get("reattach_exited"):
+            if attach_only:
+                return {"ok": False, "exited": True, "exit_code": sess.exit_code, **sess.meta()}
+            STATE.pty_sessions.pop(sid, None)
+            sess = None
+        created = False
+        if sess is None:
+            if attach_only:
+                return {"ok": False, "missing": True, "id": sid}
+            if len(STATE.pty_sessions) >= 24:
+                raise RuntimeError("too many PTY sessions")
+            sess = PTYSession(
+                sid=sid, cols=cols, rows=rows, cwd=str(body.get("cwd") or ""),
+                user_req=str(body.get("user") or "auto"), shell=str(body.get("shell") or "/bin/bash"),
+                env_extra=body.get("env") or {},
+            )
+            STATE.pty_sessions[sid] = sess
+            created = True
+        else:
+            sess.resize(cols, rows)
+    return {"ok": True, "created": created, **sess.meta()}
+
+
+def handle_ws_pty(handler, ws: WebSocket, query: dict):
+    """Pure-binary PTY stream: no text frame is EVER emitted on stdout.
+    Open/resize happen via POST /pty/open & /pty/resize before/during the stream."""
+    sid = (query.get("id") or [""])[0]
+    if not re.match(r"^[A-Za-z0-9_-]{1,64}$", sid):
+        ws.send_close(1008, "invalid or missing pty id")
+        return
+    with STATE.lock:
+        sess = STATE.pty_sessions.get(sid)
+    if sess is None:
+        # Allow direct WS attach/open for API clients without a preceding POST.
+        try:
+            sess = PTYSession(sid=sid, cols=80, rows=24, cwd="", user_req="auto", shell="/bin/bash", env_extra={})
+            with STATE.lock:
+                STATE.pty_sessions[sid] = sess
+        except Exception:
+            ws.send_close(1011, "pty spawn failed")
+            return
+    replay = (query.get("replay") or ["1"])[0] != "0"
+    handler.connection.settimeout(None)
+    STATE.touch()
+    sess.attach(ws, replay=replay)
+
+    stop_ping = threading.Event()
+
+    def pinger():
+        while not stop_ping.wait(20):
+            if ws.closed:
+                return
+            ws.send_frame(0x9, str(int(now())).encode("ascii"))
+
+    threading.Thread(target=pinger, daemon=True).start()
+    try:
+        while True:
+            op, payload = ws.recv_message()
+            if op in (0x1, 0x2):
+                STATE.touch()
+            if op == 0x2:
+                sess.write(payload)
+            elif op == 0x1:
+                ctl = safe_json(payload)
+                if not isinstance(ctl, dict):
+                    continue
+                c = ctl.get("op")
+                if c == "in":
+                    try:
+                        sess.write(base64.b64decode(str(ctl.get("data") or ""), validate=True))
+                    except Exception:
+                        pass
+                elif c == "resize":
+                    sess.resize(ctl.get("cols") or 80, ctl.get("rows") or 24)
+                elif c == "signal":
+                    sess.signal_fg(str(ctl.get("sig") or "INT"))
+                elif c == "close":
+                    if ctl.get("kill"):
+                        sess.terminate()
+                    ws.send_close(1000, "client detach")
+                    break
+    finally:
+        stop_ping.set()
+        sess.detach(ws)
+
+
+def handle_ws_tunnel(handler, ws: WebSocket, query: dict):
+    try:
+        port = int((query.get("port") or [""])[0])
+    except ValueError:
+        ws.send_close(1008, "bad port")
+        return
+    if not (1 <= port <= 65535) or port in STATE.blocked_ports:
+        ws.send_close(1008, "port not allowed")
+        return
+    host = (query.get("host") or ["127.0.0.1"])[0]
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        ws.send_close(1008, "loopback only")
+        return
+    try:
+        upstream = socket.create_connection(("127.0.0.1", port), timeout=10)
+    except OSError as exc:
+        ws.send_close(1011, f"upstream connect failed: {exc.strerror or 'refused'}"[:100])
+        return
+    upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    upstream.settimeout(None)
+    handler.connection.settimeout(None)
+
+    stop = threading.Event()
+
+    def up_to_ws():
+        try:
+            while not stop.is_set():
+                try:
+                    data = upstream.recv(32768)
+                except OSError:
+                    break
+                if not data:
+                    ws.send_close(1000, "upstream eof")
+                    break
+                STATE.touch()
+                if not ws.send_binary(data):
+                    break
+        finally:
+            stop.set()
+            try:
+                upstream.shutdown(socket.SHUT_RD)
+            except OSError:
+                pass
+
+    t = threading.Thread(target=up_to_ws, daemon=True)
+    t.start()
+
+    def pinger():
+        while not stop.wait(20):
+            if not ws.send_frame(0x9, b"vl"):
+                stop.set()
+                return
+
+    threading.Thread(target=pinger, daemon=True).start()
+    try:
+        while not stop.is_set():
+            op, payload = ws.recv_message()
+            if op == 0x2:
+                STATE.touch()
+                upstream.sendall(payload)
+            elif op == 0x1:
+                ctl = safe_json(payload)
+                if isinstance(ctl, dict) and ctl.get("op") == "half-close":
+                    try:
+                        upstream.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+    finally:
+        stop.set()
+        try:
+            upstream.close()
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# HTTP request handler
+# ---------------------------------------------------------------------------
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "VOIDLINK-Agent/" + AGENT_VERSION
+
+    def log_message(self, fmt, *args):
+        # Never log query strings or auth headers; write minimal local log if enabled.
+        if os.environ.get("VL_AGENT_DEBUG") == "1":
+            sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+
+    def _extract_token(self) -> str:
+        auth = self.headers.get("Authorization", "")
+        if auth.startswith("Basic "):
+            try:
+                decoded = base64.b64decode(auth[6:].strip(), validate=True).decode("utf-8", "replace")
+                user, _, pw = decoded.partition(":")
+                if user in ("voidlink", "vl", "agent", ""):
+                    return pw
+            except Exception:
+                return ""
+        elif auth.startswith("Bearer "):
+            return auth[7:].strip()
+        xt = self.headers.get("X-Voidlink-Token", "")
+        return xt.strip() if xt else ""
+
+    def _authorize(self) -> bool:
+        # Authentication alone is NOT user activity: watchdog /telemetry & /health probes
+        # authenticate every 30s and must never reset the true-idle clock.
+        if STATE.check_token(self._extract_token()):
+            return True
+        body = b'{"error":"unauthorized"}'
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="voidlink-agent"')
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except OSError:
+            pass
+        return False
+
+    def _json(self, code: int, obj: dict):
+        raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        try:
+            self.wfile.write(raw)
+        except OSError:
+            pass
+
+    def _read_body(self) -> bytes:
+        self.connection.settimeout(30.0)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if n < 0 or n > MAX_HTTP_JSON:
+            return b""
+        return self.rfile.read(n) if n else b"{}"
+
+    def _try_websocket(self, path: str, query: dict) -> bool:
+        if self.headers.get("Upgrade", "").lower() != "websocket":
+            return False
+        if not self._authorize():
+            return True
+        key = self.headers.get("Sec-WebSocket-Key", "").strip()
+        version = self.headers.get("Sec-WebSocket-Version", "").strip()
+        if not key or version != "13":
+            self._json(400, {"error": "invalid websocket handshake"})
+            return True
+        self.send_response(101, "Switching Protocols")
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", WebSocket.accept_key(key))
+        self.end_headers()
+        self.wfile.flush()
+        self.close_connection = True
+        ws = WebSocket(self.rfile, self.wfile, self.connection)
+        with STATE.lock:
+            if STATE.active_ws >= 32:
+                ws.send_close(1013, "too many active streams")
+                return True
+            STATE.active_ws += 1
+        try:
+            if path == "/ws/pty":
+                handle_ws_pty(self, ws, query)
+            elif path == "/ws/tunnel":
+                handle_ws_tunnel(self, ws, query)
+            else:
+                ws.send_close(1008, "unknown websocket endpoint")
+        except (WSClose, OSError, ConnectionError):
+            pass
+        except Exception:
+            if os.environ.get("VL_AGENT_DEBUG") == "1":
+                traceback.print_exc()
+            ws.send_close(1011, "internal error")
+        finally:
+            with STATE.lock:
+                STATE.active_ws = max(0, STATE.active_ws - 1)
+            try:
+                ws.send_close(1000)
+            except Exception:
+                pass
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        return True
+
+    def do_GET(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        path, query = parsed.path, urllib.parse.parse_qs(parsed.query)
+        if self._try_websocket(path, query):
+            return
+        if path == "/" and not self.headers.get("Authorization"):
+            # Unauthenticated root returns only a minimal service ident (no host details).
+            self._json(200, {"service": "voidlink-agent", "auth": "required"})
+            return
+        if not self._authorize():
+            return
+        if path in ("/health", "/alive"):
+            self._json(200, {"ok": True, "version": AGENT_VERSION, "uptime_s": int(now() - STATE.started)})
+            return
+        if path == "/telemetry":
+            self._json(200, collect_telemetry())
+            return
+        if path == "/vault/status":
+            jid = (query.get("id") or [""])[0]
+            try:
+                since = int((query.get("since") or ["0"])[0] or 0)
+            except ValueError:
+                since = 0
+            job = STATE.vault_jobs.get(jid)
+            if not job:
+                self._json(404, {"error": "unknown vault job"})
+                return
+            self._json(200, job.snapshot(since=since))
+            return
+        if path == "/file":
+            target = (query.get("path") or [""])[0]
+            if not target or "\0" in target:
+                self._json(400, {"error": "missing path"})
+                return
+            try:
+                st = os.stat(target)
+                if not stat.S_ISREG(st.st_mode):
+                    self._json(400, {"error": "not a regular file"})
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(st.st_size))
+                self.send_header("X-File-Mode", oct(stat.S_IMODE(st.st_mode)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                with open(target, "rb") as fh:
+                    while True:
+                        chunk = fh.read(65536)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        STATE.touch()
+            except FileNotFoundError:
+                self._json(404, {"error": "not found"})
+            except PermissionError:
+                self._json(403, {"error": "permission denied"})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except OSError as exc:
+                self._json(500, {"error": str(exc)[:160]})
+            return
+        self._json(404, {"error": "not found"})
+
+    def do_PUT(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        query = urllib.parse.parse_qs(parsed.query)
+        if parsed.path != "/file":
+            self._json(404, {"error": "not found"})
+            return
+        if not self._authorize():
+            return
+        target = (query.get("path") or [""])[0]
+        if not target or "\0" in target or not os.path.isabs(target):
+            self._json(400, {"error": "absolute path required"})
+            return
+        self.connection.settimeout(300.0)
+        try:
+            length = int(self.headers.get("Content-Length") or -1)
+        except ValueError:
+            length = -1
+        if length < 0 or length > MAX_UPLOAD_BYTES:
+            self._json(411, {"error": "valid Content-Length required"})
+            return
+        mode_s = (query.get("mode") or [""])[0]
+        parent = os.path.dirname(target) or "/"
+        try:
+            os.makedirs(parent, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(prefix=".vl-upload-", dir=parent)
+            remaining = length
+            sha = hashlib.sha256()
+            with os.fdopen(fd, "wb") as fh:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(65536, remaining))
+                    if not chunk:
+                        raise ConnectionError("short upload body")
+                    fh.write(chunk)
+                    sha.update(chunk)
+                    remaining -= len(chunk)
+                    STATE.touch()
+            if mode_s:
+                os.chmod(tmp_path, int(mode_s, 8) & 0o7777)
+            else:
+                os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, target)
+            self._json(200, {"ok": True, "path": target, "bytes": length, "sha256": sha.hexdigest()})
+        except PermissionError:
+            self._json(403, {"error": "permission denied"})
+        except Exception as exc:
+            self._json(500, {"error": str(exc)[:160]})
+        finally:
+            try:
+                if "tmp_path" in locals() and os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    def do_POST(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+        if not self._authorize():
+            return
+        body = safe_json(self._read_body())
+        if body is None or not isinstance(body, dict):
+            self._json(400, {"error": "invalid JSON"})
+            return
+
+        if path == "/activity":
+            STATE.touch()
+            self._json(200, {"ok": True, "ts": iso(STATE.last_activity)})
+            return
+
+        if path == "/busy":
+            key = str(body.get("key") or "controller-op")[:64]
+            ttl = max(5, min(3600, int(body.get("ttl") or 300)))
+            if body.get("clear"):
+                with STATE.lock:
+                    STATE.busy_marks.pop(key, None)
+            else:
+                with STATE.lock:
+                    STATE.busy_marks[key] = now() + ttl
+            self._json(200, {"ok": True, "key": key})
+            return
+
+        if path == "/exec":
+            cmd = body.get("cmd")
+            if not isinstance(cmd, str) or not cmd.strip():
+                self._json(400, {"error": "cmd required"})
+                return
+            timeout = max(1, min(3600, int(body.get("timeout") or 60)))
+            cwd = str(body.get("cwd") or "")
+            if not cwd or not os.path.isdir(cwd):
+                cwd = default_workspace_dir()
+            max_out = max(4096, min(1024 * 1024, int(body.get("max_output") or 262144)))
+            want_root = bool(body.get("root", False))
+            STATE.touch()
+            argv = ["/bin/bash", "-lc", cmd]
+            if want_root and os.geteuid() != 0:
+                if STATE.sudo_ok():
+                    argv = ["sudo", "-n", "/bin/bash", "-lc", cmd]
+                else:
+                    self._json(403, {"error": "root requested but passwordless sudo is unavailable", "root": False})
+                    return
+            t0 = now()
+            try:
+                proc = subprocess.Popen(
+                    argv, cwd=cwd, stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+                )
+                try:
+                    out, err = proc.communicate(timeout=timeout)
+                    timed_out = False
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    out, err = proc.communicate()
+                trunc = False
+                if len(out) > max_out:
+                    half = max_out // 2
+                    out = out[:half] + b"\n...[VOIDLINK truncated]...\n" + out[-half:]
+                    trunc = True
+                if len(err) > max_out:
+                    half = max_out // 2
+                    err = err[:half] + b"\n...[VOIDLINK truncated]...\n" + err[-half:]
+                    trunc = True
+                self._json(200, {
+                    "exit_code": proc.returncode if not timed_out else 124,
+                    "timed_out": timed_out, "truncated": trunc,
+                    "duration_ms": int((now() - t0) * 1000),
+                    "stdout": out.decode("utf-8", "replace"),
+                    "stderr": err.decode("utf-8", "replace"),
+                })
+            except Exception as exc:
+                self._json(500, {"error": str(exc)[:200]})
+            return
+
+        if path == "/pty/open":
+            STATE.touch()
+            try:
+                self._json(200, get_or_open_pty(body))
+            except ValueError as exc:
+                self._json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                self._json(500, {"ok": False, "error": str(exc)[:200]})
+            return
+
+        if path == "/pty/write":
+            sid = str(body.get("id") or "")
+            with STATE.lock:
+                sess = STATE.pty_sessions.get(sid)
+            if not sess:
+                self._json(404, {"ok": False, "error": "unknown pty id"})
+                return
+            try:
+                data = base64.b64decode(str(body.get("data") or ""), validate=True)
+            except Exception:
+                self._json(400, {"ok": False, "error": "invalid base64 data"})
+                return
+            sess.write(data)
+            self._json(200, {"ok": True, "bytes": len(data)})
+            return
+
+        if path in ("/pty/resize", "/pty/signal", "/pty/close"):
+            if path != "/pty/close":
+                STATE.touch()
+            sid = str(body.get("id") or "")
+            with STATE.lock:
+                sess = STATE.pty_sessions.get(sid)
+            if not sess:
+                self._json(404, {"ok": False, "error": "unknown pty id"})
+                return
+            if path == "/pty/resize":
+                sess.resize(body.get("cols") or 80, body.get("rows") or 24)
+            elif path == "/pty/signal":
+                sess.signal_fg(str(body.get("sig") or "INT"))
+            else:
+                if body.get("kill"):
+                    sess.terminate()
+                with STATE.lock:
+                    clients = list(sess.clients)
+                for ws in clients:
+                    ws.send_close(1000, "closed by controller")
+            self._json(200, {"ok": True, **sess.meta()})
+            return
+
+        if path == "/pty/list":
+            with STATE.lock:
+                sessions = list(STATE.pty_sessions.values())
+            self._json(200, {"sessions": [{
+                "id": s.sid, "pid": s.pid, "clients": s.client_count(),
+                "exit_code": s.exit_code, "actual_user": s.actual_user,
+                "foreground_pgid": s.foreground_pgid(),
+                "created": iso(s.created),
+                "detached_s": int(now() - s.last_client_detach) if s.last_client_detach else 0,
+            } for s in sessions]})
+            return
+
+        if path == "/ls":
+            target = str(body.get("path") or ".")
+            if "\0" in target:
+                self._json(400, {"error": "bad path"})
+                return
+            try:
+                if os.path.isdir(target):
+                    items = []
+                    with os.scandir(target) as it:
+                        for i, entry in enumerate(it):
+                            if i >= 1000:
+                                break
+                            try:
+                                st = entry.stat(follow_symlinks=False)
+                                kind = "d" if stat.S_ISDIR(st.st_mode) else ("l" if stat.S_ISLNK(st.st_mode) else "f")
+                                items.append({
+                                    "name": entry.name, "type": kind, "size": st.st_size,
+                                    "mode": oct(stat.S_IMODE(st.st_mode)), "mtime": int(st.st_mtime),
+                                })
+                            except OSError:
+                                items.append({"name": entry.name, "type": "?", "size": 0})
+                    self._json(200, {"path": os.path.abspath(target), "type": "d", "items": items})
+                else:
+                    st = os.stat(target)
+                    self._json(200, {
+                        "path": os.path.abspath(target), "type": "f", "size": st.st_size,
+                        "mode": oct(stat.S_IMODE(st.st_mode)), "mtime": int(st.st_mtime),
+                    })
+            except FileNotFoundError:
+                self._json(404, {"error": "not found"})
+            except PermissionError:
+                self._json(403, {"error": "permission denied"})
+            except OSError as exc:
+                self._json(500, {"error": str(exc)[:160]})
+            return
+
+        if path == "/ssh/ensure":
+            try:
+                self._json(200, ensure_sshd(body))
+            except Exception as exc:
+                self._json(500, {"enabled": False, "error": str(exc)[:200]})
+            return
+
+        if path == "/vault/start":
+            STATE.touch()
+            tool = str(body.get("tool") or "restic")
+            bin_path = resolve_vault_bin(tool)
+            if not bin_path:
+                self._json(200, {"started": False, "error": f"{tool} not installed in sandbox", "missing": tool})
+                return
+            args = body.get("args")
+            if not isinstance(args, list) or not all(isinstance(a, str) for a in args) or len(args) > 64:
+                self._json(400, {"error": "args must be a list of strings"})
+                return
+            env_extra = body.get("env") if isinstance(body.get("env"), dict) else {}
+            clean_env = {}
+            for k, v in env_extra.items():
+                if re.match(r"^[A-Z0-9_]+$", str(k)):
+                    clean_env[str(k)] = str(v)
+            if body.get("use_sudo") and os.geteuid() != 0 and STATE.sudo_ok():
+                import shlex as _shlex
+                fd_ef, ef_path = tempfile.mkstemp(prefix="vault-env-", dir=STATE.state_dir)
+                with os.fdopen(fd_ef, "w", encoding="utf-8") as ef:
+                    for k, v in clean_env.items():
+                        ef.write(f"{k}={_shlex.quote(v)}\n")
+                os.chmod(ef_path, 0o600)
+                # env file is 0600 owned by user; root sources & unlinks it even if sourcing fails.
+                try:
+                    argv = [
+                        "sudo", "-n", "/bin/bash", "-c",
+                        'rc=0; { set -a; . "$1"; set +a; } || rc=$?; rm -f -- "$1"; '
+                        'if [ "$rc" -eq 0 ]; then shift; exec "$@"; else exit "$rc"; fi',
+                        "vl-vault", ef_path, bin_path,
+                    ] + args
+                    job = VaultJob(argv, {}, cwd=body.get("cwd"))
+                except Exception:
+                    try:
+                        os.unlink(ef_path)
+                    except OSError:
+                        pass
+                    raise
+            else:
+                job = VaultJob([bin_path] + args, clean_env, cwd=body.get("cwd"))
+            with STATE.lock:
+                STATE.vault_jobs[job.job_id] = job
+                if len(STATE.vault_jobs) > 20:
+                    done = [k for k, j in STATE.vault_jobs.items() if not j.running]
+                    for k in done[: len(STATE.vault_jobs) - 20]:
+                        STATE.vault_jobs.pop(k, None)
+            self._json(200, {"started": job.exit_code != 127, "id": job.job_id, "exit_code": job.exit_code})
+            return
+
+        if path == "/vault/archive":
+            try:
+                job, err = start_archive_job(body)
+            except Exception as exc:
+                job, err = None, str(exc)[:200]
+            if err or job is None:
+                self._json(200, {"started": False, "error": err or "archive job failed"})
+                return
+            with STATE.lock:
+                STATE.vault_jobs[job.job_id] = job
+            self._json(200, {"started": job.exit_code != 127, "id": job.job_id, "exit_code": job.exit_code})
+            return
+
+        if path == "/vault/cancel":
+            jid = str(body.get("id") or "")
+            job = STATE.vault_jobs.get(jid)
+            if not job:
+                self._json(404, {"error": "unknown vault job"})
+                return
+            job.cancel()
+            self._json(200, {"ok": True})
+            return
+
+        self._json(404, {"error": "not found"})
+
+
+class AgentServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 64
+
+
+def run_fd_pipeline() -> int:
+    """Read {pipeline, secrets:{fd:str}} from stdin (fd 0) and exec /bin/bash -c pipeline
+    with secret material exposed only on the requested inherited fds."""
+    env_raw = sys.stdin.buffer.read(65536)
+    spec = json.loads(env_raw.decode("utf-8"))
+    pipeline = spec["pipeline"]
+    secrets = {int(k): str(v).encode("utf-8") for k, v in spec.get("secrets", {}).items()}
+    pass_fds = []
+    writers = []
+    staged = []
+    for tfd in sorted(secrets):
+        rf, wf = os.pipe()
+        srf = fcntl.fcntl(rf, fcntl.F_DUPFD, 20)
+        swf = fcntl.fcntl(wf, fcntl.F_DUPFD, 20)
+        os.close(rf)
+        os.close(wf)
+        staged.append((tfd, srf, swf, secrets[tfd]))
+    for tfd, srf, swf, data in staged:
+        os.dup2(srf, tfd, inheritable=True)
+        os.close(srf)
+        pass_fds.append(tfd)
+        writers.append((swf, data))
+    proc = subprocess.Popen(["/bin/bash", "-c", pipeline], pass_fds=pass_fds)
+    for wf, data in writers:
+        try:
+            os.write(wf, data + b"\n")
+        finally:
+            os.close(wf)
+    return proc.wait()
+
+
+def _read_fd_secret(fd: int) -> bytes:
+    with os.fdopen(os.dup(fd), "rb") as fh:
+        return fh.read().strip()
+
+
+def _hmac_key(passphrase: bytes) -> bytes:
+    return hashlib.pbkdf2_hmac("sha256", passphrase, b"voidlink-archive-hmac-v1", 200_000, dklen=32)
+
+
+def hmac_seal(pass_fd: int) -> int:
+    """Streaming Encrypt-then-MAC trailer over stdin -> stdout (magic + ciphertext + HMAC-SHA256)."""
+    import hmac as _hmac
+    key = _hmac_key(_read_fd_secret(pass_fd))
+    mac = _hmac.new(key, digestmod=hashlib.sha256)
+    magic = b"VLE1"
+    mac.update(magic)
+    sys.stdout.buffer.write(magic)
+    while True:
+        chunk = sys.stdin.buffer.read(65536)
+        if not chunk:
+            break
+        mac.update(chunk)
+        sys.stdout.buffer.write(chunk)
+    sys.stdout.buffer.write(mac.digest())
+    sys.stdout.buffer.flush()
+    return 0
+
+
+def hmac_unseal(pass_fd: int) -> int:
+    """Verify HMAC-SHA256 over the ENTIRE ciphertext before emitting a single byte to tar."""
+    import hmac as _hmac
+    key = _hmac_key(_read_fd_secret(pass_fd))
+    mac = _hmac.new(key, digestmod=hashlib.sha256)
+    tmp = tempfile.NamedTemporaryFile(prefix="vl-unseal-", dir=STATE.state_dir if STATE else None, delete=False)
+    total = 0
+    try:
+        while True:
+            chunk = sys.stdin.buffer.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            tmp.write(chunk)
+        tmp.flush()
+        if total < 36:
+            sys.stderr.write("vl_agent: archive too short / corrupt\n")
+            return 2
+        size = os.fstat(tmp.fileno()).st_size
+        body_len = size - 32
+        tmp.seek(0)
+        magic = tmp.read(4)
+        if magic != b"VLE1":
+            sys.stderr.write("vl_agent: not a VLE1 sealed archive\n")
+            return 2
+        mac.update(magic)
+        remaining = body_len - 4
+        while remaining > 0:
+            chunk = tmp.read(min(65536, remaining))
+            if not chunk:
+                return 2
+            mac.update(chunk)
+            remaining -= len(chunk)
+        expected = tmp.read(32)
+        if not _hmac.compare_digest(mac.digest(), expected):
+            sys.stderr.write("vl_agent: HMAC verification failed (wrong passphrase or tampered archive)\n")
+            return 3
+        tmp.seek(4)
+        remaining = body_len - 4
+        while remaining > 0:
+            chunk = tmp.read(min(65536, remaining))
+            if not chunk:
+                break
+            sys.stdout.buffer.write(chunk)
+            remaining -= len(chunk)
+        sys.stdout.buffer.flush()
+        return 0
+    finally:
+        name = tmp.name
+        try:
+            tmp.close()
+        except OSError:
+            pass
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
+
+
+def main():
+    global STATE
+    if len(sys.argv) >= 2 and sys.argv[1] == "__run_pipeline":
+        return run_fd_pipeline()
+    if len(sys.argv) >= 3 and sys.argv[1] in ("__seal", "__unseal"):
+        fd = int(sys.argv[2])
+        return hmac_seal(fd) if sys.argv[1] == "__seal" else hmac_unseal(fd)
+    ap = argparse.ArgumentParser(description="VOIDLINK in-sandbox bridge agent")
+    ap.add_argument("command", nargs="?", default="serve", choices=["serve", "version"])
+    ap.add_argument("--bind", default=os.environ.get("VL_AGENT_BIND", "0.0.0.0"))
+    ap.add_argument("--port", type=int, default=int(os.environ.get("VL_AGENT_PORT", "18773")))
+    ap.add_argument("--token-file", default=os.environ.get("VL_AGENT_TOKEN_FILE", ""))
+    ap.add_argument("--state-dir", default=os.environ.get("VL_AGENT_STATE_DIR", ""))
+    args = ap.parse_args()
+
+    if args.command == "version":
+        print(AGENT_VERSION)
+        return 0
+
+    token = os.environ.get("VL_AGENT_TOKEN", "").strip()
+    if not token and args.token_file and os.path.exists(args.token_file):
+        token = read_text(args.token_file).strip()
+    if not token or len(token) < 32:
+        sys.stderr.write("vl_agent: token missing or too short (>=32 chars required via VL_AGENT_TOKEN or --token-file)\n")
+        return 2
+
+    state_dir = args.state_dir
+    if not state_dir:
+        base = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else tempfile.gettempdir()
+        state_dir = os.path.join(base, f"voidlink-agent-{os.getuid()}")
+    os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    os.chmod(state_dir, 0o700)
+
+    STATE = State(token=token, state_dir=state_dir, port=args.port)
+    pathlib.Path(state_dir, "agent.pid").write_text(str(os.getpid()), encoding="ascii")
+    os.chmod(os.path.join(state_dir, "agent.pid"), 0o600)
+
+    threading.Thread(target=reap_loop, daemon=True).start()
+    srv = AgentServer((args.bind, args.port), Handler)
+
+    def stop(_sig, _frm):
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    sys.stderr.write(f"vl_agent {AGENT_VERSION} listening on {args.bind}:{args.port} pid={os.getpid()}\n")
+    sys.stderr.flush()
+    try:
+        srv.serve_forever(poll_interval=0.25)
+    finally:
+        srv.server_close()
+        try:
+            stop_managed_sshd(state_dir)
+            with STATE.lock:
+                jobs = list(STATE.vault_jobs.values())
+            for job in jobs:
+                job.cancel()
+        except Exception:
+            pass
+        try:
+            os.unlink(os.path.join(state_dir, "agent.pid"))
+        except OSError:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
