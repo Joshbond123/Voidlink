@@ -19,7 +19,13 @@ vl_require_privilege() {
 }
 
 # Decode real capabilities & restrictions into a human-readable report (stdout).
+# Args: [compact] — compact skips the raw /proc dump, tool list and platform notes so the
+# report fits a phone screen (38 rows) together with the diagnostics panels above it.
+# shellcheck disable=SC2120
 vl_privilege_report() {
+  local compact="${1:-}" rows="${VL_H:-24}"
+  [[ "$rows" =~ ^[0-9]+$ ]] || rows=24
+  if [[ -z "$compact" ]] && (( rows < 46 )); then compact="compact"; fi
   if [[ "${VL_AGENT_READY:-0}" != "1" ]]; then
     printf 'Not connected to a live sandbox. Run: voidlink connect\n' >&2
     return 96
@@ -39,7 +45,9 @@ vl_privilege_report() {
   os_pretty="$(vl_telem_get os_pretty Linux)"
 
   local raw_caps=""
-  raw_caps="$(vl_remote_exec 'grep -E "^(Uid|Gid|Cap(Inh|Prm|Eff|Bnd)):" /proc/self/status; echo "---"; command -v docker podman unshare systemd-run 2>/dev/null || true' 0 10 2>/dev/null || true)"
+  if [[ "$compact" != "compact" ]]; then
+    raw_caps="$(vl_remote_exec 'grep -E "^(Uid|Gid|Cap(Inh|Prm|Eff|Bnd)):" /proc/self/status; echo "---"; command -v docker podman unshare systemd-run 2>/dev/null || true' 0 10 2>/dev/null || true)"
+  fi
 
   cat <<EOF
 COMPUTER IDENTITY & PRIVILEGE REPORT (live-verified)
@@ -59,6 +67,9 @@ PRIVILEGES
   CAP_SYS_CHROOT   : ${capc}   (real chroot into Kali/other rootfs)
   User Namespace   : active=${userns} · available=${userns_av}
   Kali Environment : ${kali}
+EOF
+  if [[ "$compact" != "compact" ]]; then
+    cat <<EOF
 
 RAW /proc/self/status
 ${raw_caps}
@@ -70,6 +81,9 @@ PLATFORM NOTES
   - Without systemd as PID 1, background daemons run as normal processes (e.g. nohup/setsid or
     Debian 'service' scripts); VOIDLINK's reattachable PTYs and vault hooks manage long jobs.
 EOF
+  else
+    printf '  (compact view: run `voidlink doctor` from a taller terminal for raw caps & notes)\n'
+  fi
 }
 
 # Install packages remotely inside the sandbox. Uses interactive PTY when attached to a TTY so

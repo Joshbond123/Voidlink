@@ -8,6 +8,8 @@
 #   B. Legacy v0 Cloud fallback (auth -> connect -> exec -> pause -> resume, 0 LLM tokens).
 #   C. Real background watchdog loop: busy guard blocks auto-pause; true idle auto-pauses cleanly.
 set -uo pipefail
+# The caller's real key must never leak into mock runs: env keys win over saved ones.
+unset OPENHANDS_API_KEY VOIDLINK_OH_KEY
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/voidlink-cloud-local.XXXXXXXX")"
@@ -285,7 +287,36 @@ if vl_connect_computer 1 0 1 >/dev/null 2>&1; then
     t_fail "final=$final_st reason=$p_reason conn=$p_conn"
   fi
 else
-  t_fail "watchdog scenario connect failed"
+  t_fail "watchdog scenario connect failed: ${VL_LAST_CONNECT_ERROR:-no error captured} (http=${VL_LAST_HTTP_KIND:-?})"
+fi
+
+# ===========================================================================
+# Scenario D: WORKER_<n> ingress label with NO exposed_urls.port (production shape)
+# The listen port must come from the sandbox WORKER_<n> env var — never from the label.
+# ===========================================================================
+echo "== Cloud D: worker port resolved from sandbox WORKER_<n> env (no exposed port) =="
+start_mock womock VL_MOCK_WORKER_OMIT_PORT=1 VL_MOCK_START_DELAY_POLLS=1 || exit 1
+HD="$WORK/home-d"; mkdir -p "$HD"; chmod 700 "$HD"
+printf '%s\n' "$MOCK_KEY" | cli_env "$HD" --auth-stdin >/dev/null 2>&1 || { t_fail "D auth failed"; }
+
+t_begin "connect succeeds when WORKER_1 has no exposed_urls.port (env fallback, no TCP/1 bind)"
+d_json="$(cli_env "$HD" connect --json 2>"$WORK/conn-d.err")" && drc=0 || drc=$?
+d_sid="$(printf '%s' "$d_json" | jget 'd.get("sandbox_id","")' x 2>/dev/null || true)"
+d_conn="$(printf '%s' "$d_json" | jget 'd.get("connection_status","")' x 2>/dev/null || true)"
+d_wport="$(jq -r '.worker_port // ""' "$HD/.local/state/voidlink/state.json" 2>/dev/null || true)"
+d_expect="$(ctl GET /state | "$PY" -c 'import json,sys; d=json.load(sys.stdin); print(list(d["sandboxes"].values())[0]["worker_port"])' 2>/dev/null || true)"
+if (( drc == 0 )) && [[ -n "$d_sid" && "$d_conn" == "CONNECTED" && -n "$d_wport" && "$d_wport" == "$d_expect" && "$d_wport" -ge 1024 ]]; then
+  t_ok
+else
+  t_fail "drc=$drc conn=$d_conn wport=$d_wport expect=$d_expect err=$(cat "$WORK/conn-d.err" 2>/dev/null)"
+fi
+
+t_begin "exec runs inside the sandbox on the env-resolved worker port"
+d_out="$(cli_env "$HD" exec -- 'printf D_ENV_PORT_OK; id -un' 2>/dev/null)" && derc=0 || derc=$?
+if (( derc == 0 )) && [[ "$d_out" == *D_ENV_PORT_OK* ]]; then
+  t_ok
+else
+  t_fail "derc=$derc out=$d_out"
 fi
 
 printf '\nCLOUD LOCAL SUMMARY: %d passed, %d failed (total: %d)\n' "$PASS" "$FAIL" "$TOTAL"

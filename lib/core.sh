@@ -53,8 +53,17 @@ VL_CONVERSATION_ID=""
 VL_SANDBOX_STATUS="UNKNOWN"
 VL_RUNTIME_URL=""            # AGENT_SERVER exposed URL (no trailing slash)
 VL_WORKER_URL=""             # WORKER_* exposed URL used by vl_agent (no trailing slash)
-VL_WORKER_PORT=""
+VL_WORKER_NAME=""            # WORKER_<n> ingress name (a URL label, NOT a TCP port)
+VL_WORKER_PORT=""            # in-sandbox listen port; empty until resolved from a trusted source
+VL_WORKER_CANDIDATES=""      # newline list: name|url|declared_port for every WORKER_* ingress
+VL_EXPOSED_URLS_JSON="[]"    # raw exposed_urls from the last sandbox inspection
 VL_AGENT_READY=0
+VL_BRIDGE_OK_EPOCH=0       # epoch of last successful /telemetry probe (dashboard/diagnostics)
+VL_BRIDGE_LATENCY_MS=0     # last measured end-to-end bridge latency
+VL_LAST_HTTP_MS=0          # best-effort timing for the last vl_bridge_req (direct calls only)
+VL_TERM_SESSIONS=""        # cached /pty/list TSV rows (refreshed by the dashboard, never per-frame)
+VL_TERM_CACHE_TS=0
+VL_TERM_CACHE_NOTE=""
 VL_SSH_READY=0
 VL_LINK_ESTABLISHED=0      # 1 only while this session intentionally holds an active RUNNING uplink
 VL_LAST_RECOVER_ATTEMPT=0
@@ -256,6 +265,15 @@ vl_base64_encode() {
 
 vl_is_uint() {
   [[ "${1-}" =~ ^[0-9]+$ ]]
+}
+
+# Ports VOIDLINK may bind inside a sandbox. Privileged ports (<1024) are rejected:
+# a WORKER_<n> URL *label* is not a listen port, and binding TCP/1 only hides the
+# real ingress port behind a service that the Worker proxy can never reach.
+vl_port_valid() {
+  local p="${1-}"
+  [[ "$p" =~ ^[0-9]{1,5}$ ]] || return 1
+  (( 10#$p >= 1024 && 10#$p <= 65535 ))
 }
 
 vl_to_uint() {

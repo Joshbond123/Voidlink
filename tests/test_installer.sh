@@ -91,6 +91,7 @@ for f in "$app/bin/voidlink" "$app/uninstall.sh" "$PREFIX/bin/voidlink"; do
 done
 if (( rc == 0 && cr_count == 0 && shebang_ok == 1 )) \
   && [[ -x "$app/sandbox/vl_agent" && -f "$app/lib/ws_client.js" ]] \
+  && [[ -f "$app/assets/voidlink-wallpaper.png" && "$(stat -c '%a' "$app/assets/voidlink-wallpaper.png")" == "644" ]] \
   && [[ "$(stat -c '%a' "$app")" == "700" && "$(stat -c '%a' "$PREFIX/bin/voidlink")" == "700" ]] \
   && "$PREFIX/bin/voidlink" --self-check >/dev/null 2>&1; then
   t_ok "bash install.sh from CRLF/0644 shared dir: LF-normalized (sh+py+js), 700/600 perms, --self-check PASS"

@@ -116,28 +116,45 @@ if (( bad == 0 )); then t_ok; else t_fail "non-64 rc"; fi
 
 echo "== Unit 2b: OpenHands worker port discovery =="
 
-t_begin "worker URL label WORKER_1 uses explicit non-privileged exposed_urls.port"
-VL_RUNTIME_URL="" VL_WORKER_URL="" VL_WORKER_PORT=""
-worker_urls='[{"name":"AGENT_SERVER","url":"https://agent.example","port":8000},{"name":"WORKER_1","url":"https://worker.example","port":18773}]'
-vl_cloud_parse_urls "$worker_urls" "18773"
-if [[ "$VL_WORKER_URL" == "https://worker.example" && "$VL_WORKER_PORT" == "18773" ]]; then
+t_begin "vl_port_valid accepts real listen ports and rejects privileged/invalid ones"
+bad=0
+for p in 1 22 1023 0 65536 99999 abc "" 12x; do
+  vl_port_valid "$p" && bad=1
+done
+for p in 1024 12000 18773 65535; do
+  vl_port_valid "$p" || bad=1
+done
+if (( bad == 0 )); then t_ok; else t_fail "vl_port_valid misclassified a port"; fi
+
+t_begin "production shape: WORKER_1 -> exposed_urls.port 12000 (label is not a port)"
+VL_RUNTIME_URL="" VL_WORKER_URL="" VL_WORKER_PORT="" VL_WORKER_NAME="" VL_WORKER_CANDIDATES=""
+worker_urls='[{"name":"AGENT_SERVER","url":"https://agent.example","port":60000},{"name":"WORKER_1","url":"https://work-1.example/","port":12000},{"name":"WORKER_2","url":"https://work-2.example/","port":12001}]'
+vl_cloud_parse_urls "$worker_urls" ""
+if [[ "$VL_WORKER_URL" == "https://work-1.example" && "$VL_WORKER_PORT" == "12000" && "$VL_WORKER_NAME" == "WORKER_1" ]]; then
   t_ok
 else
-  t_fail "url=$VL_WORKER_URL port=$VL_WORKER_PORT"
+  t_fail "url=$VL_WORKER_URL port=$VL_WORKER_PORT name=$VL_WORKER_NAME"
 fi
 
-t_begin "worker label WORKER_1 without a valid port never selects privileged TCP/1"
-VL_RUNTIME_URL="" VL_WORKER_URL="" VL_WORKER_PORT=""
+t_begin "exposed_urls.port=1 never becomes a bind port; resolution defers to sandbox env"
+VL_RUNTIME_URL="" VL_WORKER_URL="" VL_WORKER_PORT="" VL_WORKER_NAME="" VL_WORKER_CANDIDATES=""
 worker_urls='[{"name":"WORKER_1","url":"https://worker.example","port":1}]'
-vl_cloud_parse_urls "$worker_urls" "18773"
-if [[ "$VL_WORKER_URL" == "https://worker.example" && "$VL_WORKER_PORT" == "18773" ]]; then
+vl_cloud_parse_urls "$worker_urls" ""
+if [[ "$VL_WORKER_URL" == "https://worker.example" && "$VL_WORKER_NAME" == "WORKER_1" && -z "$VL_WORKER_PORT" ]] \
+  && [[ "$VL_WORKER_CANDIDATES" == *"WORKER_1|https://worker.example|"* ]]; then
   t_ok
 else
-  t_fail "url=$VL_WORKER_URL port=$VL_WORKER_PORT"
+  t_fail "url=$VL_WORKER_URL port=$VL_WORKER_PORT name=$VL_WORKER_NAME cand=$VL_WORKER_CANDIDATES"
 fi
+
+t_begin "missing exposed_urls.port keeps port empty (no 18773 guess, no label parse)"
+VL_RUNTIME_URL="" VL_WORKER_URL="" VL_WORKER_PORT="" VL_WORKER_NAME="" VL_WORKER_CANDIDATES=""
+worker_urls='[{"name":"WORKER_1","url":"https://worker.example"}]'
+vl_cloud_parse_urls "$worker_urls" ""
+if [[ "$VL_WORKER_URL" == "https://worker.example" && -z "$VL_WORKER_PORT" ]]; then t_ok; else t_fail "url=$VL_WORKER_URL port=$VL_WORKER_PORT"; fi
 
 t_begin "preferred worker port is selected from multiple exposed workers"
-VL_RUNTIME_URL="" VL_WORKER_URL="" VL_WORKER_PORT=""
+VL_RUNTIME_URL="" VL_WORKER_URL="" VL_WORKER_PORT="" VL_WORKER_NAME="" VL_WORKER_CANDIDATES=""
 worker_urls='[{"name":"WORKER_19001","url":"https://worker-a.example","port":19001},{"name":"WORKER_18773","url":"https://worker-b.example","port":18773}]'
 vl_cloud_parse_urls "$worker_urls" "18773"
 if [[ "$VL_WORKER_URL" == "https://worker-b.example" && "$VL_WORKER_PORT" == "18773" ]]; then
@@ -145,6 +162,13 @@ if [[ "$VL_WORKER_URL" == "https://worker-b.example" && "$VL_WORKER_PORT" == "18
 else
   t_fail "url=$VL_WORKER_URL port=$VL_WORKER_PORT"
 fi
+
+t_begin "vl_worker_resolve_port trusts override > exposed_urls.port and rejects privileged values"
+VL_RT_STDOUT=""
+r1="$(VOIDLINK_WORKER_PORT=13000 vl_worker_resolve_port WORKER_1 12000)"
+r2="$(VOIDLINK_WORKER_PORT=22 vl_worker_resolve_port WORKER_1 12000)"
+r3="$(VOIDLINK_WORKER_PORT=22 vl_worker_resolve_port WORKER_1 1)"
+if [[ "$r1" == "13000" && "$r2" == "12000" && -z "$r3" ]]; then t_ok; else t_fail "r1=$r1 r2=$r2 r3=$r3"; fi
 
 echo "== Unit 2: redaction, key sanitization, URL allowlist & numeric helpers =="
 
@@ -256,7 +280,7 @@ card_ok=1
 for cols in 44 60 80 120; do
   w=$(( cols - 1 ))   # 1-col left margin + box width VL_W == terminal columns
   VL_W="$w"
-  for fn in vl_render_header_panel vl_render_metrics_panel vl_render_identity_panel vl_render_persistence_panel vl_render_lifecycle_panel vl_render_menu_grid; do
+  for fn in vl_render_connection_panel vl_render_header_panel vl_render_metrics_panel vl_render_terminals_panel vl_render_identity_panel vl_render_persistence_panel vl_render_lifecycle_panel vl_render_short_screen_hud vl_render_menu_grid; do
     cap="$(vl_capture_at_width "$w" "$fn")"
     while IFS= read -r ln; do
       vl_len="$(vl_visible_len "$ln")"
@@ -480,6 +504,71 @@ if [[ "$VL_LAST_HTTP_CODE" == "403" && "$VL_LAST_HTTP_KIND" == "forbidden" && "$
   t_ok
 else
   t_fail "code=$VL_LAST_HTTP_CODE kind=$VL_LAST_HTTP_KIND err=$VL_LAST_HTTP_ERROR"
+fi
+
+t_begin 'bridge launcher never relies on the bash-only /dev/tcp probe (sandbox exec is /bin/sh)'
+if grep -q 'exec 3<>/dev/tcp' "$REPO_ROOT/lib/transport.sh"; then
+  t_fail "lib/transport.sh still uses /dev/tcp; /bin/sh cannot execute it so healthy launches look failed"
+else
+  t_ok
+fi
+
+# --- worker launcher: real port-identity classification, executed through /bin/sh ---
+python3 -u -m http.server 0 --bind 127.0.0.1 >"$WORK/foreign.out" 2>&1 &
+foreign_pid=$!
+agent_pid=""
+cleanup_ports() { [[ -n "$foreign_pid" ]] && kill "$foreign_pid" 2>/dev/null; [[ -n "$agent_pid" ]] && kill "$agent_pid" 2>/dev/null; return 0; }
+trap 'cleanup_ports; rm -rf -- "$WORK"' EXIT
+foreign_port=""
+for _ in $(seq 1 40); do
+  foreign_port="$(sed -n 's/.*port \([0-9]\{2,\}\).*/\1/p' "$WORK/foreign.out" | head -n1)"
+  [[ -n "$foreign_port" ]] && break
+  sleep 0.1
+done
+# Stub the remote executor: run the command locally through /bin/sh exactly like agent-server.
+vl_rt_exec() { VL_RT_STDOUT="$(/bin/sh -c "$1" 2>/dev/null)"; VL_RT_STDERR=""; return 0; }
+vl_rt_upload() { return 0; }
+
+t_begin 'vl_worker_local_probe reports FOREIGN for a non-VOIDLINK listener'
+probe_out="$(vl_worker_local_probe "$foreign_port" python3)"
+if [[ "$probe_out" == FOREIGN:* ]]; then t_ok; else t_fail "port=$foreign_port probe=$probe_out"; fi
+
+t_begin 'vl_worker_launch_agent refuses to claim a foreign service as vl_agent'
+VL_LAUNCH_STATE=""
+if vl_worker_launch_agent "$foreign_port" "$WORK" python3; then
+  t_fail "launcher reported success on a foreign port (state=$VL_LAUNCH_STATE)"
+elif [[ "$VL_LAUNCH_STATE" == "foreign" ]]; then
+  t_ok
+else
+  t_fail "state=$VL_LAUNCH_STATE"
+fi
+
+# Free the port before the agent takes it over.
+kill "$foreign_pid" 2>/dev/null || true
+wait "$foreign_pid" 2>/dev/null || true
+foreign_pid=""
+sleep 0.3
+t_begin 'vl_worker_local_probe recognises a real vl_agent (VOIDLINK) and launch reuses it'
+token="$(printf 'a%.0s' $(seq 1 64))"
+mkdir -p "$WORK/agentstate"
+printf '%s' "$token" > "$WORK/agentstate/token"
+python3 "$REPO_ROOT/sandbox/vl_agent" serve --bind 127.0.0.1 --port "$foreign_port" --token-file "$WORK/agentstate/token" --state-dir "$WORK/agentstate" >"$WORK/agent.out" 2>&1 &
+agent_pid=$!
+agent_up=0
+for _ in $(seq 1 60); do
+  grep -q 'listening on' "$WORK/agent.out" 2>/dev/null && { agent_up=1; break; }
+  sleep 0.1
+done
+if (( agent_up )); then
+  probe_out="$(vl_worker_local_probe "$foreign_port" python3)"
+  VL_LAUNCH_STATE=""
+  if vl_worker_launch_agent "$foreign_port" "$WORK" python3 && [[ "$VL_LAUNCH_STATE" == "reused" && "$probe_out" == "VOIDLINK" ]]; then
+    t_ok
+  else
+    t_fail "probe=$probe_out state=$VL_LAUNCH_STATE"
+  fi
+else
+  t_fail "vl_agent did not start: $(tail -n2 "$WORK/agent.out" 2>/dev/null)"
 fi
 
 printf '\nUNIT SUMMARY: %d passed, %d failed (total: %d)\n' "$PASS" "$FAIL" "$TOTAL"

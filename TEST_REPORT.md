@@ -190,3 +190,70 @@ All defects below were caught by executing the new tests, inspecting logs/transc
 Verified behaviors in this sandbox:
 - No key present → `LIVE OPENHANDS SUMMARY: BLOCKED BY ENVIRONMENT (exit 77)` → overall `run_all.sh` exit `0`.
 - Temporary dummy key against real `https://app.all-hands.dev` → reached network probe → `curl rc=35 SSL_ERROR_SYSCALL` → exit `77` (honestly reported as blocked, not auth failure or pass) → dummy key immediately `shred -u`'d.
+
+---
+
+## 7. v3.0.1 verification — worker-port / bridge bootstrap fix (2026-12-05, UTC)
+
+**Scope of this run:** the OpenHands connection failure reported as
+`Cannot open sandbox PTY: vl_agent running in sandbox but worker URL … failed external HTTPS probe`
+plus `vl_agent … listening on 0.0.0.0:1`, verified against a **real OpenHands Cloud sandbox**, not a mock.
+
+### 7.1 Root cause (two independent defects, both required to reproduce)
+
+| # | Defect | Effect |
+|---|---|---|
+| 1 | `WORKER_<n>` ingress **labels** were parsed as TCP ports (`WORKER_1` → port `1`). The real container port lives in `exposed_urls[].port` / the sandbox `WORKER_<n>` env value (`12000`/`12001`). | `vl_agent` refused to bind `1` (privileged) or, when forced, bound nothing routable → ingress had no backend. |
+| 2 | The launch readiness probe used the **bash-only** `exec 3<>/dev/tcp/...` idiom. The sandbox exec shell is `/bin/sh` (observed: `/bin/sh: 1: tree: not found`), so every probe failed with a syntax error even when `vl_agent` was listening correctly. | The controller declared the launch failed, killed the healthy agent, and fell back to `agent-server (degraded: no PTY/SSH)`. That is the exact "worker URL … failed external HTTPS probe" + "SSH unavailable … falling back to reattachable PTY" pair. |
+
+The mock test server executes commands with `/bin/bash -c`, which masked defect 2 in CI; the real
+agent-server uses `/bin/sh -c`.
+
+### 7.2 Fixes implemented
+
+- `lib/transport.sh`
+  - `vl_worker_resolve_port`: `VOIDLINK_WORKER_PORT` → `exposed_urls.port` → sandbox `WORKER_<n>` env; the label suffix is never used, and privileged/invalid ports are rejected.
+  - `vl_worker_local_probe` (**new**): shell-agnostic Python probe classifying a loopback port as `CLOSED` / `VOIDLINK` / `FOREIGN:<server>` via `/health` + `Server: VOIDLINK-Agent/…`.
+  - `vl_worker_launch_agent`: reuses a `VOIDLINK` listener, refuses to adopt or kill a foreign service (actionable error instead), and only reports `started` after a real listener is observed.
+  - Bootstrap: one controlled restart when a leftover agent rejects the current bridge token; external `GET /health` over the public `https://work-N-…` URL still gates `CONNECTED`.
+- `lib/dispatch.sh` — diagnostics `BRIDGE` row now shows `PASS (WORKER_1:12000, agent 3.0.0, root=sudo)` and `EXEC PROBE` includes the live `pty` result, so a degraded link is visible instead of hidden (the previous two-row addition overflowed a 38-row phone screen).
+- `lib/provision.sh` — `vl_privilege_report` gained a compact mode (auto-selected below 46 rows) so diagnostics + footprint + privileges fit one phone screen.
+- `tests/test_unit.sh` — 4 new regression checks: no `exec 3<>/dev/tcp` in `lib/transport.sh`, `FOREIGN` classification, refusal to claim a foreign listener, and reuse of a real `vl_agent` (all executed through `/bin/sh`, mirroring the sandbox).
+- `tests/test_live_sandbox_ops.sh` (**new**) — opt-in live suite (below).
+- `tests/test_integration_pty.py`, `README.md` — diagnostics expectations, screenshot regeneration, and the new "Worker port resolution & bridge bootstrap" section.
+
+### 7.3 Live sandbox evidence (real OpenHands Cloud)
+
+| Check | Result |
+|---|---|
+| `voidlink connect --json` | `connection_status=CONNECTED`, `transport=ssh-over-ws + pty-ws`, `root_mode=sudo` |
+| Resolved worker | `WORKER_1` → sandbox port `12000` (not `1`), `GET https://work-1-…/health` → `PASS` |
+| SSH | end-to-end over `/ws/tunnel`, host key pinned (`SHA256:ZVWQchZ80RttlNXkq/K4ImRFZga4nNIDFspyelA/EIM`) |
+| `tests/test_live_sandbox_ops.sh --with-packages` | see 7.4 |
+
+### 7.4 Suite results on this branch
+
+| Suite | Checks | Passed | Failed |
+|---|---:|---:|---:|
+| ShellCheck `-S warning` (all shell files) | — | — | **0 issues** |
+| `tests/test_unit.sh` | 70 | 70 | 0 |
+| `tests/test_agent_protocol.py` | 40 | 38 | **2 (pre-existing)** |
+| `tests/test_cloud_local.sh` | 13 | 13 | 0 |
+| `tests/test_installer.sh` | 8 | 8 | 0 |
+| `tests/test_wallpaper.sh` | 7 | 7 | 0 |
+| `tests/test_integration_pty.py` (14 PNGs regenerated) | 33 | 33 | 0 |
+| `tests/test_live_sandbox_ops.sh --with-packages` (real Cloud sandbox) | 20 | 20 | 0 |
+
+**Pre-existing failures, not introduced here:** `bit-flipped ciphertext rejected by HMAC before extraction`
+and `vl_agent SIGTERM shutdown … removes agent.pid`. Both were reproduced unchanged in a clean
+`origin/main` worktree (`7a2a83e`) on this host, and both passed in the original v3.0.0 report which
+used Python 3.11.2; this host runs Python 3.13. They are tracked separately and are outside the
+connection/dashboard/wallpaper scope of this branch.
+
+### 7.5 Still not verifiable here
+
+- **Physical Android device.** Termux layout, `noexec` shared storage, CRLF, `$PREFIX` rewriting,
+  wallpaper install/boot hook and the 38-row TUI were verified in the Termux harness; actual
+  rendering of `assets/voidlink-wallpaper.png` on a handset (`termux-wallpaper -f`) needs a device.
+- **Live OpenHands key** is read from `/tmp/.voidlink_test_oh_key` (mode `0600`) for the live suites;
+  it is never echoed, never written to `state.json`, and never committed.

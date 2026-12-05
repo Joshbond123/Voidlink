@@ -38,6 +38,10 @@ fi
 if [[ -f "$LAUNCHER" ]] && grep -q "VOIDLINK_APP_DIR=" "$LAUNCHER" 2>/dev/null; then
   rm -f -- "$LAUNCHER"
 fi
+# Remove the installed wallpaper copy + Termux:Boot hook (Android wallpaper itself stays).
+WALLPAPER_FILE="${VOIDLINK_DATA_DIR:-$HOME/.local/share/voidlink}/wallpaper.png"
+WALLPAPER_BOOT="$HOME/.termux/boot/00-voidlink-wallpaper"
+rm -f -- "$WALLPAPER_FILE" "$WALLPAPER_BOOT" 2>/dev/null || true
 echo "VOIDLINK application files removed. Remote OpenHands computer was NOT modified."
 
 if (( PURGE )); then
