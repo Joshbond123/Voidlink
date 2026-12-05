@@ -211,6 +211,37 @@ VOIDLINK never prints `CONNECTED`, `SSH READY`, or `ROOT` based on wishful think
    - **Agent-Server REST:** Worker ingress down → commands run via `POST /api/bash/execute_bash_command`, uploads stream multipart to `/api/file/upload`, downloads stream from `/api/file/download` (using a `Range: bytes=0-0` probe for size). UI labels show the REST/degraded path and self-heal back to WSS when ingress recovers.
 6. **Root & Kali:** root shells verify `id -u == 0` via non-interactive or interactive `sudo`. If `sudo` is unavailable, VOIDLINK reports `USER-ONLY (no root)`. Kali uses `chroot` only when capabilities permit; otherwise it installs and enters an unprivileged PRoot rootfs.
 
+### Worker port resolution & bridge bootstrap
+
+The `vl_agent` bridge is reached through a **Worker ingress**, and the two are easy to confuse:
+
+| Source | Meaning |
+|---|---|
+| `WORKER_1`, `WORKER_2` (sandbox env) | **Ingress labels**, not TCP ports. `WORKER_1` can route to container port `12000`. |
+| `exposed_urls[].port` (Cloud API) | The container port that ingress proxies to — authoritative. |
+| `VOIDLINK_WORKER_PORT` | Explicit operator override, used first when set. |
+
+Binding `1` (or any port `<1024`) because the label ends in `_1` is the classic failure
+(`vl_agent ... listening on 0.0.0.0:1`). VOIDLINK resolves the port from the table above and
+**refuses** privileged/invalid ports before launching anything.
+
+Bootstrap also verifies *what* is listening before trusting it:
+
+1. **Shell-agnostic probe.** The sandbox exec shell is `/bin/sh`; `/dev/tcp` is a bashism, so the
+   loopback probe runs in Python and classifies the port as `CLOSED`, `VOIDLINK` (our
+   `VOIDLINK-Agent/3.0.0` `/health` responder) or `FOREIGN:<server>`.
+2. **Foreign services are reported, never adopted or killed.** A leftover `python -m http.server`
+   on `12000` produces an actionable message instead of a false "bridge failed" or a killed
+   unrelated process.
+3. **Token continuity.** The bridge token is read from the sandbox side (`bridge_token`), so a
+   reattach after `Termux` restart authenticates against the agent that is already running; if that
+   agent holds a stale token, it is restarted once with the current one.
+4. **External verification.** Success is only declared after `GET /health` over the public
+   `https://work-N-...` URL returns `PASS` — a loopback listener alone is never enough.
+
+Diagnostics ([10]) shows the resolved `BRIDGE` line as `PASS (WORKER_1:12000, agent 3.0.0,
+root=sudo)` plus a live `pty` probe, so a degraded link is visible instead of hidden.
+
 ---
 
 ## Lifecycle, keepalive, and safe replacement
@@ -316,11 +347,12 @@ bash tests/run_all.sh --with-live  # same explicit opt-in for live probe
 |---|---:|---|
 | ShellCheck (`-S warning`) | all shell files | `install.sh`, `uninstall.sh`, `bin/voidlink`, `lib/*.sh`, `tests/*.sh` — 0 warnings/errors |
 | Syntax (`py_compile`, `node --check`) | 3 + 1 | `sandbox/vl_agent`, mock server, Python suites, `lib/ws_client.js` |
-| `tests/test_unit.sh` | **60** | Input normalization/injection defense, redaction, schema-3 secret stripping, width/clamping, Cloud guards, subshell HTTP status, org `X-Org-Id`, v0 auth fallback, link self-heal gating |
+| `tests/test_unit.sh` | **70** | Input normalization/injection defense, redaction, schema-3 secret stripping, width/clamping, Cloud guards, subshell HTTP status, org `X-Org-Id`, v0 auth fallback, link self-heal gating |
 | `tests/test_agent_protocol.py` | **36** | Real sockets + binary WSS frames, NUL/invalid-UTF-8 PTY bytes, resize, detach/replay, fragmented PUT, `/ws/tunnel` TCP piping, `VLE1` tamper/wrong-pass rejection, real `sudo` restic/archive, true-idle & loopback-only SSH counting, OpenSSH `[listener]` proctitle reuse & zero-orphan shutdown |
-| `tests/test_cloud_local.sh` | **11** | Org-scoped v1 lifecycle, delayed start-task poll, non-mutating external pause/delete, `401` revocation, v0 connect/exec/pause/resume (0 LLM), watchdog busy guard → true-idle auto-pause |
+| `tests/test_cloud_local.sh` | **13** | Org-scoped v1 lifecycle, delayed start-task poll, non-mutating external pause/delete, `401` revocation, v0 connect/exec/pause/resume (0 LLM), watchdog busy guard → true-idle auto-pause |
 | `tests/test_installer.sh` | **8** | Non-Termux refusal, bad flags, real kernel `noexec` mount (`126`), CRLF shared-storage install, `0700`/`0600` perms, zero `gh` deps, uninstall & `--purge` |
 | `tests/test_integration_pty.py` | **33** | Real `pexpect` PTY TUI + real `/usr/sbin/sshd` + real CLI lifecycle, ingress drop/reconnect, `Ctrl-]` detach, pause refusal (`75`), backup/replace/external-delete restore, `80×24` & `48×20` layouts, 14 PNG screenshots |
+| `tests/test_live_sandbox_ops.sh` | **20** | Opt-in live sandbox ops against a real OpenHands sandbox: API-key auth, sandbox discovery, in-process bridge bootstrap, real port resolution, exec inside the sandbox, root (`sudo`) escalation, file upload/download checksums, `apt-get` install as root, PTY open/write/read, forced reconnect + session reattach, post-reconnect exec (`--with-packages` adds the package test) |
 | `tests/test_live_openhands.sh` | live / `77` | Real `app.all-hands.dev` read-only key verify + `--status --json --live` + leak scan; `--with-sandbox` runs full connect/exec/pause/resume/marker with EXIT-trap cleanup |
 
 **Latest result:** **148 / 148 local checks passed, 0 failed, all static checks clean.** Live OpenHands Cloud egress from the Arena build sandbox is blocked at the TLS layer (`curl: (35) SSL_ERROR_SYSCALL` on `app.all-hands.dev:443`), so the live suite honestly exits **`77` (blocked)** and is never claimed as passed. No physical Android handset was available; Termux layout, `noexec` shared storage, CRLF, and `$PREFIX` shebang rewriting were verified in a kernel `noexec` Termux harness.

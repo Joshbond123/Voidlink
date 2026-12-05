@@ -506,5 +506,70 @@ else
   t_fail "code=$VL_LAST_HTTP_CODE kind=$VL_LAST_HTTP_KIND err=$VL_LAST_HTTP_ERROR"
 fi
 
+t_begin 'bridge launcher never relies on the bash-only /dev/tcp probe (sandbox exec is /bin/sh)'
+if grep -q 'exec 3<>/dev/tcp' "$REPO_ROOT/lib/transport.sh"; then
+  t_fail "lib/transport.sh still uses /dev/tcp; /bin/sh cannot execute it so healthy launches look failed"
+else
+  t_ok
+fi
+
+# --- worker launcher: real port-identity classification, executed through /bin/sh ---
+python3 -u -m http.server 0 --bind 127.0.0.1 >"$WORK/foreign.out" 2>&1 &
+foreign_pid=$!
+agent_pid=""
+cleanup_ports() { [[ -n "$foreign_pid" ]] && kill "$foreign_pid" 2>/dev/null; [[ -n "$agent_pid" ]] && kill "$agent_pid" 2>/dev/null; return 0; }
+trap 'cleanup_ports; rm -rf -- "$WORK"' EXIT
+foreign_port=""
+for _ in $(seq 1 40); do
+  foreign_port="$(sed -n 's/.*port \([0-9]\{2,\}\).*/\1/p' "$WORK/foreign.out" | head -n1)"
+  [[ -n "$foreign_port" ]] && break
+  sleep 0.1
+done
+# Stub the remote executor: run the command locally through /bin/sh exactly like agent-server.
+vl_rt_exec() { VL_RT_STDOUT="$(/bin/sh -c "$1" 2>/dev/null)"; VL_RT_STDERR=""; return 0; }
+vl_rt_upload() { return 0; }
+
+t_begin 'vl_worker_local_probe reports FOREIGN for a non-VOIDLINK listener'
+probe_out="$(vl_worker_local_probe "$foreign_port" python3)"
+if [[ "$probe_out" == FOREIGN:* ]]; then t_ok; else t_fail "port=$foreign_port probe=$probe_out"; fi
+
+t_begin 'vl_worker_launch_agent refuses to claim a foreign service as vl_agent'
+VL_LAUNCH_STATE=""
+if vl_worker_launch_agent "$foreign_port" "$WORK" python3; then
+  t_fail "launcher reported success on a foreign port (state=$VL_LAUNCH_STATE)"
+elif [[ "$VL_LAUNCH_STATE" == "foreign" ]]; then
+  t_ok
+else
+  t_fail "state=$VL_LAUNCH_STATE"
+fi
+
+# Free the port before the agent takes it over.
+kill "$foreign_pid" 2>/dev/null || true
+wait "$foreign_pid" 2>/dev/null || true
+foreign_pid=""
+sleep 0.3
+t_begin 'vl_worker_local_probe recognises a real vl_agent (VOIDLINK) and launch reuses it'
+token="$(printf 'a%.0s' $(seq 1 64))"
+mkdir -p "$WORK/agentstate"
+printf '%s' "$token" > "$WORK/agentstate/token"
+python3 "$REPO_ROOT/sandbox/vl_agent" serve --bind 127.0.0.1 --port "$foreign_port" --token-file "$WORK/agentstate/token" --state-dir "$WORK/agentstate" >"$WORK/agent.out" 2>&1 &
+agent_pid=$!
+agent_up=0
+for _ in $(seq 1 60); do
+  grep -q 'listening on' "$WORK/agent.out" 2>/dev/null && { agent_up=1; break; }
+  sleep 0.1
+done
+if (( agent_up )); then
+  probe_out="$(vl_worker_local_probe "$foreign_port" python3)"
+  VL_LAUNCH_STATE=""
+  if vl_worker_launch_agent "$foreign_port" "$WORK" python3 && [[ "$VL_LAUNCH_STATE" == "reused" && "$probe_out" == "VOIDLINK" ]]; then
+    t_ok
+  else
+    t_fail "probe=$probe_out state=$VL_LAUNCH_STATE"
+  fi
+else
+  t_fail "vl_agent did not start: $(tail -n2 "$WORK/agent.out" 2>/dev/null)"
+fi
+
 printf '\nUNIT SUMMARY: %d passed, %d failed (total: %d)\n' "$PASS" "$FAIL" "$TOTAL"
 (( FAIL == 0 ))

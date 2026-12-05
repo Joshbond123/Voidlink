@@ -67,6 +67,8 @@ vl_gen_token() {
   printf '%s' "$hex"
 }
 
+# Optional force=1 rotates the key; callers currently rely on the default.
+# shellcheck disable=SC2120
 vl_ensure_controller_key() {
   local force="${1:-0}"
   if (( force )); then
@@ -344,10 +346,43 @@ vl_worker_resolve_port() {
   return 1
 }
 
-# Launch vl_agent on a validated port and wait for the loopback listener.
-# Returns 0 on VL_STARTED; stderr detail is left in VL_RT_STDOUT/VL_RT_STDERR.
+# Classify what answers on a loopback port: CLOSED, VOIDLINK (our agent) or FOREIGN:<server>.
+# /dev/tcp is a bashism and the sandbox exec shell is /bin/sh, so probe in Python instead.
+vl_worker_local_probe() {
+  local port="$1" py="${2:-python3}" out=""
+  vl_rt_exec "\"$py\" -c 'import socket,sys,urllib.request,urllib.error
+p=int(sys.argv[1]); s=socket.socket(); s.settimeout(0.5)
+if s.connect_ex((\"127.0.0.1\",p))!=0:
+    print(\"CLOSED\"); sys.exit(0)
+try:
+    urllib.request.urlopen(\"http://127.0.0.1:%d/health\"%p,timeout=1); print(\"VOIDLINK\"); sys.exit(0)
+except urllib.error.HTTPError as e:
+    srv=e.headers.get(\"Server\",\"\")
+    print(\"VOIDLINK\" if srv.startswith(\"VOIDLINK-Agent\") else \"FOREIGN:\"+srv); sys.exit(0)
+except Exception:
+    print(\"FOREIGN:unreachable\"); sys.exit(0)' '$port'" "" 12 >/dev/null 2>&1 || true
+  out="$(printf '%s' "$VL_RT_STDOUT" | tr -d '\r\n')"
+  printf '%s' "${out:-UNKNOWN}"
+}
+
+# Launch vl_agent on a validated port and wait for a *VOIDLINK* listener.
+# Sets VL_LAUNCH_STATE to started|reused|foreign|failed and returns 0 for started/reused.
+# A foreign service on the port is reported, never mistaken for our agent (and never killed).
 vl_worker_launch_agent() {
-  local port="$1" remote_dir="$2" py_bin="$3" launch_cmd
+  local port="$1" remote_dir="$2" py_bin="$3" state
+  VL_LAUNCH_STATE="failed"
+  state="$(vl_worker_local_probe "$port" "$py_bin")"
+  if [[ "$state" == "VOIDLINK" ]]; then
+    VL_LAUNCH_STATE="reused"
+    return 0
+  fi
+  if [[ "$state" == FOREIGN:* ]]; then
+    VL_LAUNCH_STATE="foreign"
+    VL_LAUNCH_FOREIGN="${state#FOREIGN:}"
+    return 1
+  fi
+
+  local launch_cmd
   launch_cmd="$(cat <<EOF
 set -u
 U=\$(id -u)
@@ -355,23 +390,33 @@ if [ -d /dev/shm ] && [ -w /dev/shm ]; then SD="/dev/shm/voidlink-agent-\$U"; el
 umask 077
 mkdir -p "\$SD" && chmod 700 "\$SD"
 cp "$remote_dir/bridge_token" "\$SD/token" && chmod 600 "\$SD/token"
-if ! ( exec 3<>/dev/tcp/127.0.0.1/$port ) 2>/dev/null; then
-  setsid nohup "$py_bin" "$remote_dir/vl_agent" serve --bind 0.0.0.0 --port "$port" --token-file "\$SD/token" --state-dir "\$SD" >>"\$SD/agent.log" 2>&1 </dev/null &
-fi
-for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-  if ( exec 3<>/dev/tcp/127.0.0.1/$port ) 2>/dev/null; then echo VL_STARTED; exit 0; fi
-  sleep 0.25
-done
-echo VL_FAILED
-tail -n 5 "\$SD/agent.log" 2>/dev/null || true
-exit 1
+setsid nohup "$py_bin" "$remote_dir/vl_agent" serve --bind 0.0.0.0 --port "$port" --token-file "\$SD/token" --state-dir "\$SD" >>"\$SD/agent.log" 2>&1 </dev/null &
+echo VL_LAUNCHED
+exit 0
 EOF
 )"
-  vl_rt_exec "$launch_cmd" "" 25 >/dev/null 2>&1 || true
-  [[ "$VL_RT_STDOUT" == *VL_STARTED* ]]
+  vl_rt_exec "$launch_cmd" "" 20 >/dev/null 2>&1 || true
+
+  local i=0
+  while (( i < 24 )); do
+    i=$(( i + 1 ))
+    state="$(vl_worker_local_probe "$port" "$py_bin")"
+    case "$state" in
+      VOIDLINK) VL_LAUNCH_STATE="started"; return 0 ;;
+      FOREIGN:*)
+        VL_LAUNCH_STATE="foreign"
+        VL_LAUNCH_FOREIGN="${state#FOREIGN:}"
+        return 1
+        ;;
+    esac
+    sleep 0.25
+  done
+
+  vl_rt_exec 'SD=/dev/shm/voidlink-agent-$(id -u); [ -d "$SD" ] || SD=/tmp/voidlink-agent-$(id -u); tail -n 3 "$SD/agent.log" 2>/dev/null' "" 10 >/dev/null 2>&1 || true
+  VL_LAUNCH_STATE="failed"
+  return 1
 }
 
-# Real external round-trip through Cloud worker ingress. Never assume a local bind is reachable.
 vl_worker_wait_health() {
   local i=0 health=""
   while (( i < 8 )); do
@@ -498,20 +543,42 @@ vl_bridge_bootstrap() {
     fi
 
     started_here=0
-    if vl_worker_launch_agent "$port" "$remote_dir" "$py_bin"; then
-      started_here=1
-    else
-      last_error="vl_agent failed to bind sandbox port ${port} (${c_name:-WORKER}): $(printf '%s' "$VL_RT_STDOUT$VL_RT_STDERR" | tail -n 3 | tr '\n' ' ')"
+    local retried=0
+    while :; do
+      if vl_worker_launch_agent "$port" "$remote_dir" "$py_bin"; then
+        [[ "$VL_LAUNCH_STATE" == "started" ]] && started_here=1
+        break
+      fi
+      if [[ "$VL_LAUNCH_STATE" == "foreign" ]]; then
+        last_error="sandbox port ${port} (${c_name:-WORKER}) is already served by a non-VOIDLINK process (${VL_LAUNCH_FOREIGN:-unknown}); stop it or map another WORKER_* ingress to a free port"
+        vl_log WARN "$last_error"
+        break
+      fi
+      last_error="vl_agent failed to start on sandbox port ${port} (${c_name:-WORKER}): $(printf '%s' "$VL_RT_STDOUT$VL_RT_STDERR" | tail -n 3 | tr '\n' ' ')"
       vl_log WARN "$last_error"
       vl_worker_stop_agent
-      continue
-    fi
+      break
+    done
+    [[ "$VL_LAUNCH_STATE" == "foreign" ]] && continue
 
     if vl_worker_wait_health; then
       vl_log INFO "Verified vl_agent over ${VL_WORKER_URL} on sandbox port $port"
       vl_state_merge "$(jq -nc --arg n "$VL_WORKER_NAME" --argjson p "$port" \
         '{worker_name:$n, worker_port:$p}')" >/dev/null 2>&1 || true
       return 0
+    fi
+    # A healthy agent left over from another controller may hold a different bridge token.
+    # Restart it once with the sandbox-side token we just read instead of giving up.
+    if (( started_here == 0 && retried == 0 )) && [[ -n "$(vl_worker_running_pid)" ]]; then
+      retried=1
+      vl_log INFO "Running vl_agent on port $port rejected the bridge token; restarting it"
+      vl_worker_stop_agent
+      if vl_worker_launch_agent "$port" "$remote_dir" "$py_bin" && vl_worker_wait_health; then
+        vl_log INFO "Verified restarted vl_agent over ${VL_WORKER_URL} on sandbox port $port"
+        vl_state_merge "$(jq -nc --arg n "$VL_WORKER_NAME" --argjson p "$port" \
+          '{worker_name:$n, worker_port:$p}')" >/dev/null 2>&1 || true
+        return 0
+      fi
     fi
     last_error="${c_name:-WORKER} on sandbox port ${port} failed external HTTPS probe via ${VL_WORKER_URL}: ${VL_LAST_HTTP_ERROR:-no response}"
     vl_log WARN "$last_error"

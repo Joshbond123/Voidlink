@@ -1020,11 +1020,12 @@ vl_menu_diagnostics() {
     rt_ok="PASS (idle=${plat_idle}s)"
   fi
   if [[ -n "${VL_BRIDGE_BASIC:-}" ]] && vl_bridge_probe >/dev/null 2>&1; then
-    br_ok="PASS (agent $(vl_telem_get agent_version '?'), root=$(vl_telem_get root_mode '?'))"
+    br_ok="PASS (${VL_WORKER_NAME:-WORKER}:${VL_WORKER_PORT:-?}, agent $(vl_telem_get agent_version '?'), root=$(vl_telem_get root_mode '?'))"
     local out
     out="$(vl_remote_exec 'printf DIAG_OK' 0 10 2>/dev/null || true)"
     [[ "$out" == *DIAG_OK* ]] && cmd_ok="PASS (exit=0)"
-    if vl_pty_selftest; then pty_ok="PASS (open→write→read)"; else pty_ok="FAIL (${VL_LAST_HTTP_ERROR:-no pty response})"; fi
+    if vl_pty_selftest; then pty_ok="ok"; else pty_ok="FAIL (${VL_LAST_HTTP_ERROR:-no pty response})"; fi
+    if [[ "$cmd_ok" == PASS* ]]; then cmd_ok="${cmd_ok} / pty ${pty_ok}"; else cmd_ok="FAIL (exec probe) / pty ${pty_ok}"; fi
     if (( VL_SSH_READY )); then
       out="$(vl_ssh_exec "${VL_SSH_USER}" 'printf SSH_DIAG_OK' 15 2>/dev/null || true)"
       [[ "$out" == SSH_DIAG_OK* ]] && ssh_ok="PASS (pinned ${VL_SSH_FINGERPRINT:0:19}…)" || ssh_ok="FAIL (re-run [9])"
@@ -1045,10 +1046,8 @@ vl_menu_diagnostics() {
   vl_kv "API KEY" "$key_ok"
   vl_kv "CLOUD VM" "$cloud_ok"
   vl_kv "AGENT-SRV" "$rt_ok"
-  vl_kv "WORKER" "${VL_WORKER_NAME:-none} ${C_MUTED}${VL_WORKER_URL#https://}${C_PANEL} ${C_ICE}port ${VL_WORKER_PORT:-?}${C_PANEL}"
-  vl_kv "BRIDGE" "$br_ok"
-  vl_kv "PTY PROBE" "$(vl_truncate "$pty_ok" $(( VL_W - 18 )))"
-  vl_kv "EXEC PROBE" "$cmd_ok"
+  vl_kv "BRIDGE" "$(vl_truncate "$br_ok" $(( VL_W - 18 )))"
+  vl_kv "EXEC PROBE" "$(vl_truncate "$cmd_ok" $(( VL_W - 18 )))"
   vl_kv "SSH PROBE" "$(vl_truncate "$ssh_ok" $(( VL_W - 18 )))"
   vl_panel_end
   printf '\n'

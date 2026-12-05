@@ -102,6 +102,9 @@ vl_cloud_get_conversation() {
 
 # Sync known sandbox + conversation from Cloud; does NOT auto-start.
 # Returns: 0 loaded, 94 no sandbox exists on Cloud, other = HTTP error.
+# Optional args (sandbox id, conversation id) exist for explicit callers; most call sites
+# rely on saved state, hence no arguments are passed anywhere yet.
+# shellcheck disable=SC2120
 vl_cloud_inspect() {
   local sid="${1:-${VL_SANDBOX_ID:-$(vl_state_get sandbox_id "")}}"
   local cid="${2:-${VL_CONVERSATION_ID:-$(vl_state_get conversation_id "")}}"
