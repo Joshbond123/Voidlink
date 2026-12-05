@@ -240,28 +240,149 @@ vl_remote_home() {
   printf '%s' "$VL_REMOTE_HOME"
 }
 
+# ---------------------------------------------------------------------------
+# Worker ingress discovery: resolve a *real* listen port before binding
+# ---------------------------------------------------------------------------
+
+# Port the currently running in-sandbox vl_agent listens on (empty when unknown).
+vl_worker_running_port() {
+  vl_rt_exec 'cat /dev/shm/voidlink-agent-$(id -u)/agent.port /tmp/voidlink-agent-$(id -u)/agent.port 2>/dev/null | head -n1' "" 10 >/dev/null 2>&1 || true
+  local p
+  p="$(printf '%s' "$VL_RT_STDOUT" | tr -d '\r\n ')"
+  vl_port_valid "$p" && printf '%s' "$p"
+}
+
+vl_worker_running_pid() {
+  vl_rt_exec 'cat /dev/shm/voidlink-agent-$(id -u)/agent.pid /tmp/voidlink-agent-$(id -u)/agent.pid 2>/dev/null | head -n1' "" 10 >/dev/null 2>&1 || true
+  local p
+  p="$(printf '%s' "$VL_RT_STDOUT" | tr -d '\r\n ')"
+  [[ "$p" =~ ^[0-9]+$ ]] && printf '%s' "$p"
+}
+
+vl_worker_agent_alive() {
+  local pid="${1:-}"
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  vl_rt_exec "kill -0 '$pid' 2>/dev/null && grep -qa vl_agent '/proc/$pid/cmdline' 2>/dev/null" "" 10 >/dev/null 2>&1
+}
+
+# Stop a vl_agent started by a previous controller session (wrong port, stale build, or
+# shutdown) so it cannot keep shadowing the port the Worker ingress actually routes to.
+vl_worker_stop_agent() {
+  vl_rt_exec '
+    pids=""
+    for d in "/dev/shm/voidlink-agent-$(id -u)" "/tmp/voidlink-agent-$(id -u)"; do
+      if [ -f "$d/agent.pid" ]; then
+        old=$(cat "$d/agent.pid" 2>/dev/null || true)
+        case "$old" in (*[!0-9]*|"") ;; (*) kill "$old" 2>/dev/null || true; pids="$pids $old" ;; esac
+      fi
+    done
+    i=0
+    while [ "$i" -lt 20 ]; do
+      alive=0
+      for p in $pids; do
+        if kill -0 "$p" 2>/dev/null; then alive=1; fi
+      done
+      [ "$alive" -eq 0 ] && break
+      sleep 0.25
+      i=$((i + 1))
+    done
+  ' "" 15 >/dev/null 2>&1 || true
+}
+
+# Resolve the in-sandbox listen port for one WORKER_<n> ingress from a trusted source.
+# Priority: explicit VOIDLINK_WORKER_PORT override -> exposed_urls.port -> sandbox env WORKER_<n>.
+# The WORKER_<n> label suffix is NEVER used: WORKER_1 routes to e.g. 12000, not TCP/1.
+vl_worker_resolve_port() {
+  local name="${1:-}" declared="${2:-}" p=""
+  if vl_port_valid "${VOIDLINK_WORKER_PORT:-}"; then
+    printf '%s' "$VOIDLINK_WORKER_PORT"
+    return 0
+  fi
+  if vl_port_valid "$declared"; then
+    printf '%s' "$declared"
+    return 0
+  fi
+  if [[ "$name" =~ ^[A-Z][A-Z0-9_]{0,63}$ ]]; then
+    vl_rt_exec "printf '%s' \"\${$name:-}\"" "" 10 >/dev/null 2>&1 || true
+    p="$(printf '%s' "$VL_RT_STDOUT" | tr -d '\r\n ')"
+    if vl_port_valid "$p"; then
+      printf '%s' "$p"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+# Launch vl_agent on a validated port and wait for the loopback listener.
+# Returns 0 on VL_STARTED; stderr detail is left in VL_RT_STDOUT/VL_RT_STDERR.
+vl_worker_launch_agent() {
+  local port="$1" remote_dir="$2" py_bin="$3" launch_cmd
+  launch_cmd="$(cat <<EOF
+set -u
+U=\$(id -u)
+if [ -d /dev/shm ] && [ -w /dev/shm ]; then SD="/dev/shm/voidlink-agent-\$U"; else SD="/tmp/voidlink-agent-\$U"; fi
+umask 077
+mkdir -p "\$SD" && chmod 700 "\$SD"
+cp "$remote_dir/bridge_token" "\$SD/token" && chmod 600 "\$SD/token"
+if ! ( exec 3<>/dev/tcp/127.0.0.1/$port ) 2>/dev/null; then
+  setsid nohup "$py_bin" "$remote_dir/vl_agent" serve --bind 0.0.0.0 --port "$port" --token-file "\$SD/token" --state-dir "\$SD" >>"\$SD/agent.log" 2>&1 </dev/null &
+fi
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  if ( exec 3<>/dev/tcp/127.0.0.1/$port ) 2>/dev/null; then echo VL_STARTED; exit 0; fi
+  sleep 0.25
+done
+echo VL_FAILED
+tail -n 5 "\$SD/agent.log" 2>/dev/null || true
+exit 1
+EOF
+)"
+  vl_rt_exec "$launch_cmd" "" 25 >/dev/null 2>&1 || true
+  [[ "$VL_RT_STDOUT" == *VL_STARTED* ]]
+}
+
+# Real external round-trip through Cloud worker ingress. Never assume a local bind is reachable.
+vl_worker_wait_health() {
+  local i=0 health=""
+  while (( i < 8 )); do
+    i=$(( i + 1 ))
+    health="$(vl_bridge_req GET /health "" 10 2>/dev/null || true)"
+    if jq -e --arg v "$VOIDLINK_AGENT_VERSION" '.ok == true and .version == $v' <<< "$health" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
 # Bootstrap/upgrade vl_agent inside the running sandbox via agent-server.
 # Token is written inside the sandbox (0600) and passed via --token-file (never argv).
 # Reuses an already-running compatible agent so detached PTYs and sshd survive Termux restarts.
 vl_bridge_bootstrap() {
-  local src local_sha py_bin remote_dir state_dir tok_remote=""
+  local src local_sha py_bin remote_dir
   src="$(vl_agent_source_path)"
   [[ -f "$src" ]] || { VL_LAST_HTTP_ERROR="vl_agent source missing at $src"; return 1; }
   local_sha="$(vl_sha256_file "$src")"
 
-  if [[ -z "${VL_WORKER_URL:-}" ]]; then
-    if [[ -n "${VOIDLINK_WORKER_URL:-}" ]]; then
-      VL_WORKER_URL="${VOIDLINK_WORKER_URL%/}"
-      VL_WORKER_PORT="${VOIDLINK_WORKER_PORT:-18773}"
-    else
-      VL_LAST_HTTP_KIND="no_worker_port"
-      VL_LAST_HTTP_ERROR="OpenHands sandbox exposed no WORKER_* port; set VOIDLINK_WORKER_URL for self-hosted runtimes."
-      return 1
-    fi
+  # Candidate ingresses: explicit override first, then every WORKER_* from exposed_urls.
+  local -a candidates=()
+  if [[ -n "${VOIDLINK_WORKER_URL:-}" ]]; then
+    candidates+=("${VL_WORKER_NAME:-WORKER_1}|${VOIDLINK_WORKER_URL%/}|${VOIDLINK_WORKER_PORT:-}")
   fi
-  [[ -n "${VL_WORKER_PORT:-}" ]] || VL_WORKER_PORT="18773"
+  local c_name c_url c_port
+  while IFS='|' read -r c_name c_url c_port; do
+    [[ -n "$c_url" ]] || continue
+    candidates+=("${c_name:-WORKER_1}|${c_url%/}|${c_port:-}")
+  done <<< "${VL_WORKER_CANDIDATES:-}"
+  if [[ -n "${VL_WORKER_URL:-}" ]]; then
+    candidates+=("${VL_WORKER_NAME:-WORKER_1}|${VL_WORKER_URL%/}|${VL_WORKER_PORT:-}")
+  fi
+  if (( ${#candidates[@]} == 0 )); then
+    VL_LAST_HTTP_KIND="no_worker_port"
+    VL_LAST_HTTP_ERROR="OpenHands sandbox exposed no WORKER_* ingress; set VOIDLINK_WORKER_URL (and VOIDLINK_WORKER_PORT) for self-hosted runtimes."
+    return 1
+  fi
 
-  vl_rt_exec 'command -v python3 || command -v python || true' "" 10 || true
+  vl_rt_exec 'command -v python3 || command -v python || true' "" 10 >/dev/null 2>&1 || true
   py_bin="$(printf '%s' "$VL_RT_STDOUT" | head -n1 | tr -d '\r\n ')"
   if [[ -z "$py_bin" ]]; then
     VL_LAST_HTTP_KIND="no_python"
@@ -273,16 +394,15 @@ vl_bridge_bootstrap() {
   remote_home="$(vl_remote_home)" || return 1
   remote_dir="${remote_home%/}/.local/state/voidlink"
   [[ "$remote_dir" == /* ]] || remote_dir="/.local/state/voidlink"
-  vl_rt_exec 'umask 077; mkdir -p "$HOME/.local/state/voidlink"; chmod 700 "$HOME/.local/state/voidlink"' "" 10 || {
+  vl_rt_exec 'umask 077; mkdir -p "$HOME/.local/state/voidlink"; chmod 700 "$HOME/.local/state/voidlink"' "" 10 >/dev/null 2>&1 || {
     VL_LAST_HTTP_ERROR="Cannot create ~/.local/state/voidlink inside sandbox"
     return 1
   }
 
-  # Check installed agent hash + live pid + token availability.
-  local need_install=0 need_restart=0
-  vl_rt_exec 'cat "$HOME/.local/state/voidlink/vl_agent.sha256" 2>/dev/null || true' "" 10 || true
+  # Install/upgrade the agent binary when its hash differs.
+  local need_install=0
+  vl_rt_exec 'cat "$HOME/.local/state/voidlink/vl_agent.sha256" 2>/dev/null || true' "" 10 >/dev/null 2>&1 || true
   [[ "$(printf '%s' "$VL_RT_STDOUT" | tr -d '\r\n ')" == "$local_sha" ]] || need_install=1
-
   if (( need_install )); then
     local staged="$remote_dir/vl_agent.new"
     vl_rt_upload "$src" "$staged" || {
@@ -293,12 +413,12 @@ vl_bridge_bootstrap() {
       VL_LAST_HTTP_ERROR="Failed to install vl_agent inside sandbox"
       return 1
     fi
-    need_restart=1
     vl_log INFO "Installed vl_agent ($local_sha) inside sandbox"
   fi
 
-  # Reuse existing sandbox-side token if present; otherwise mint a fresh 256-bit token.
-  vl_rt_exec 'cat "$HOME/.local/state/voidlink/bridge_token" 2>/dev/null || true' "" 10 || true
+  # Reuse the sandbox-side token when present; otherwise mint a fresh 256-bit token.
+  local tok_remote=""
+  vl_rt_exec 'cat "$HOME/.local/state/voidlink/bridge_token" 2>/dev/null || true' "" 10 >/dev/null 2>&1 || true
   tok_remote="$(printf '%s' "$VL_RT_STDOUT" | tr -d '\r\n')"
   if [[ ! "$tok_remote" =~ ^[0-9a-f]{64}$ ]]; then
     tok_remote="$(vl_gen_token)"
@@ -310,84 +430,67 @@ vl_bridge_bootstrap() {
       VL_LAST_HTTP_ERROR="Failed to provision sandbox bridge token"
       return 1
     }
-    vl_rt_exec "chmod 600 '$remote_dir/bridge_token'" "" 10 || true
-    need_restart=1
-  fi
-
-  # Check whether vl_agent is currently alive on the target worker port.
-  if (( need_restart == 0 )); then
-    vl_rt_exec "cat /dev/shm/voidlink-agent-\$(id -u)/agent.pid /tmp/voidlink-agent-\$(id -u)/agent.pid 2>/dev/null | head -n1" "" 10 || true
-    local apid="${VL_RT_STDOUT//[^0-9]/}"
-    if [[ -z "$apid" ]] || ! vl_rt_exec "kill -0 '$apid' 2>/dev/null && grep -q vl_agent '/proc/$apid/cmdline' 2>/dev/null" "" 10; then
-      need_restart=1
-    fi
-  fi
-
-  if (( need_restart )); then
-    # Stop previous agent gracefully (remote PTYs from an older version are re-created on connect)
-    # and WAIT for it to release the worker port + managed sshd before binding the replacement.
-    vl_rt_exec '
-      pids=""
-      for d in "/dev/shm/voidlink-agent-$(id -u)" "/tmp/voidlink-agent-$(id -u)"; do
-        if [ -f "$d/agent.pid" ]; then
-          old=$(cat "$d/agent.pid" 2>/dev/null || true)
-          case "$old" in (*[!0-9]*|"") ;; (*) kill "$old" 2>/dev/null || true; pids="$pids $old" ;; esac
-        fi
-      done
-      i=0
-      while [ "$i" -lt 16 ]; do
-        alive=0
-        for p in $pids; do
-          if kill -0 "$p" 2>/dev/null; then alive=1; fi
-        done
-        [ "$alive" -eq 0 ] && break
-        sleep 0.25
-        i=$((i + 1))
-      done
-    ' "" 12 || true
-
-    local launch_cmd
-    launch_cmd="$(cat <<EOF
-set -u
-U=\$(id -u)
-if [ -d /dev/shm ] && [ -w /dev/shm ]; then SD="/dev/shm/voidlink-agent-\$U"; else SD="/tmp/voidlink-agent-\$U"; fi
-umask 077
-mkdir -p "\$SD" && chmod 700 "\$SD"
-cp "$remote_dir/bridge_token" "\$SD/token" && chmod 600 "\$SD/token"
-if ! ( exec 3<>/dev/tcp/127.0.0.1/$VL_WORKER_PORT ) 2>/dev/null; then
-  setsid nohup "$py_bin" "$remote_dir/vl_agent" serve --bind 0.0.0.0 --port "$VL_WORKER_PORT" --token-file "\$SD/token" --state-dir "\$SD" >>"\$SD/agent.log" 2>&1 </dev/null &
-fi
-for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-  if ( exec 3<>/dev/tcp/127.0.0.1/$VL_WORKER_PORT ) 2>/dev/null; then echo VL_STARTED; exit 0; fi
-  sleep 0.25
-done
-echo VL_FAILED
-tail -n 5 "\$SD/agent.log" 2>/dev/null || true
-exit 1
-EOF
-)"
-    if ! vl_rt_exec "$launch_cmd" "" 25 || [[ "$VL_RT_STDOUT" != *VL_STARTED* ]]; then
-      VL_LAST_HTTP_KIND="agent_start_failed"
-      VL_LAST_HTTP_ERROR="vl_agent failed to bind sandbox worker port ${VL_WORKER_PORT}: $(printf '%s' "$VL_RT_STDOUT$VL_RT_STDERR" | tail -n 3 | tr '\n' ' ')"
-      return 1
-    fi
+    vl_rt_exec "chmod 600 '$remote_dir/bridge_token'" "" 10 >/dev/null 2>&1 || true
   fi
 
   VL_BRIDGE_TOKEN="$tok_remote"
   VL_BRIDGE_BASIC="$(printf 'voidlink:%s' "$VL_BRIDGE_TOKEN" | vl_base64_encode)"
 
-  # Real external round-trip through Cloud worker ingress (never assume local spawn == reachable).
-  local i=0 health=""
-  while (( i < 8 )); do
-    i=$(( i + 1 ))
-    health="$(vl_bridge_req GET /health "" 10 2>/dev/null || true)"
-    if jq -e --arg v "$VOIDLINK_AGENT_VERSION" '.ok == true and .version == $v' <<< "$health" >/dev/null 2>&1; then
+  # Probe every ingress candidate until one answers /health through the public URL.
+  local entry port last_error="" started_here
+  for entry in "${candidates[@]}"; do
+    IFS='|' read -r c_name c_url c_port <<< "$entry"
+    VL_WORKER_NAME="$c_name"
+    VL_WORKER_URL="$c_url"
+    if ! port="$(vl_worker_resolve_port "$c_name" "$c_port")"; then
+      last_error="${c_name:-WORKER}: no non-privileged listen port (exposed_urls.port='${c_port:-none}', sandbox \$${c_name:-WORKER} unset)"
+      vl_log WARN "$last_error"
+      continue
+    fi
+    VL_WORKER_PORT="$port"
+
+    # Reuse a healthy agent already listening on the resolved port.
+    local cur_port cur_pid
+    cur_port="$(vl_worker_running_port)"
+    cur_pid="$(vl_worker_running_pid)"
+    if [[ "$cur_port" == "$port" ]] && vl_worker_agent_alive "$cur_pid" && vl_worker_wait_health; then
+      vl_log INFO "Reused running vl_agent on sandbox port $port via ${VL_WORKER_URL}"
+      vl_state_merge "$(jq -nc --arg n "$VL_WORKER_NAME" --argjson p "$port" \
+        '{worker_name:$n, worker_port:$p}')" >/dev/null 2>&1 || true
       return 0
     fi
-    sleep 1
+
+    # A stale agent on a different port (or a failed build) must not keep running.
+    if [[ -n "$cur_pid" ]] && vl_worker_agent_alive "$cur_pid"; then
+      vl_log INFO "Stopping stale vl_agent pid=$cur_pid (port=${cur_port:-unknown}) before binding $port"
+      vl_worker_stop_agent
+    fi
+
+    started_here=0
+    if vl_worker_launch_agent "$port" "$remote_dir" "$py_bin"; then
+      started_here=1
+    else
+      last_error="vl_agent failed to bind sandbox port ${port} (${c_name:-WORKER}): $(printf '%s' "$VL_RT_STDOUT$VL_RT_STDERR" | tail -n 3 | tr '\n' ' ')"
+      vl_log WARN "$last_error"
+      vl_worker_stop_agent
+      continue
+    fi
+
+    if vl_worker_wait_health; then
+      vl_log INFO "Verified vl_agent over ${VL_WORKER_URL} on sandbox port $port"
+      vl_state_merge "$(jq -nc --arg n "$VL_WORKER_NAME" --argjson p "$port" \
+        '{worker_name:$n, worker_port:$p}')" >/dev/null 2>&1 || true
+      return 0
+    fi
+    last_error="${c_name:-WORKER} on sandbox port ${port} failed external HTTPS probe via ${VL_WORKER_URL}: ${VL_LAST_HTTP_ERROR:-no response}"
+    vl_log WARN "$last_error"
+    if (( started_here )); then
+      vl_worker_stop_agent
+    fi
   done
+
   VL_LAST_HTTP_KIND="bridge_unreachable"
-  VL_LAST_HTTP_ERROR="vl_agent running in sandbox but worker URL ${VL_WORKER_URL} failed external HTTPS probe (${VL_LAST_HTTP_ERROR})"
+  VL_LAST_HTTP_ERROR="vl_agent did not answer through any WORKER_* ingress. ${last_error}"
   return 1
 }
 

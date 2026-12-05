@@ -251,6 +251,26 @@ def test_socket_and_idle_helpers() -> None:
           not any(mod._sshd_cmdline_is_ours(r, cfg) for r in rejected_cmdlines))
 
 
+def test_listen_port_validation() -> None:
+    """A WORKER_<n> label is not a port: privileged/out-of-range ports must be refused
+    before any socket is bound, instead of silently listening on an unreachable port."""
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="voidlink-port.XXXXXX"))
+    tok = tmp / "token"
+    tok.write_text("a" * 64, encoding="ascii")
+    os.chmod(tok, 0o600)
+    for port in ("1", "22", "1023", "70000"):
+        pr = subprocess.run(
+            [sys.executable, str(AGENT), "serve", "--bind", "127.0.0.1", "--port", port,
+             "--token-file", str(tok), "--state-dir", str(tmp / "state")],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
+        )
+        err = (pr.stderr or b"").decode("utf-8", "replace")
+        check(f"vl_agent refuses privileged/invalid listen port {port} before binding",
+              pr.returncode == 2 and "refusing listen port" in err,
+              f"rc={pr.returncode} err={err[:200]}")
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> int:
     work = pathlib.Path(tempfile.mkdtemp(prefix="voidlink-agent-proto.XXXXXX"))
     os.chmod(work, 0o700)
@@ -613,6 +633,7 @@ def main() -> int:
         shutil.rmtree(work, ignore_errors=True)
 
     test_socket_and_idle_helpers()
+    test_listen_port_validation()
     print(f"\nAGENT PROTOCOL SUMMARY: {PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 

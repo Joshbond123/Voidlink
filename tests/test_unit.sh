@@ -116,28 +116,45 @@ if (( bad == 0 )); then t_ok; else t_fail "non-64 rc"; fi
 
 echo "== Unit 2b: OpenHands worker port discovery =="
 
-t_begin "worker URL label WORKER_1 uses explicit non-privileged exposed_urls.port"
-VL_RUNTIME_URL="" VL_WORKER_URL="" VL_WORKER_PORT=""
-worker_urls='[{"name":"AGENT_SERVER","url":"https://agent.example","port":8000},{"name":"WORKER_1","url":"https://worker.example","port":18773}]'
-vl_cloud_parse_urls "$worker_urls" "18773"
-if [[ "$VL_WORKER_URL" == "https://worker.example" && "$VL_WORKER_PORT" == "18773" ]]; then
+t_begin "vl_port_valid accepts real listen ports and rejects privileged/invalid ones"
+bad=0
+for p in 1 22 1023 0 65536 99999 abc "" 12x; do
+  vl_port_valid "$p" && bad=1
+done
+for p in 1024 12000 18773 65535; do
+  vl_port_valid "$p" || bad=1
+done
+if (( bad == 0 )); then t_ok; else t_fail "vl_port_valid misclassified a port"; fi
+
+t_begin "production shape: WORKER_1 -> exposed_urls.port 12000 (label is not a port)"
+VL_RUNTIME_URL="" VL_WORKER_URL="" VL_WORKER_PORT="" VL_WORKER_NAME="" VL_WORKER_CANDIDATES=""
+worker_urls='[{"name":"AGENT_SERVER","url":"https://agent.example","port":60000},{"name":"WORKER_1","url":"https://work-1.example/","port":12000},{"name":"WORKER_2","url":"https://work-2.example/","port":12001}]'
+vl_cloud_parse_urls "$worker_urls" ""
+if [[ "$VL_WORKER_URL" == "https://work-1.example" && "$VL_WORKER_PORT" == "12000" && "$VL_WORKER_NAME" == "WORKER_1" ]]; then
   t_ok
 else
-  t_fail "url=$VL_WORKER_URL port=$VL_WORKER_PORT"
+  t_fail "url=$VL_WORKER_URL port=$VL_WORKER_PORT name=$VL_WORKER_NAME"
 fi
 
-t_begin "worker label WORKER_1 without a valid port never selects privileged TCP/1"
-VL_RUNTIME_URL="" VL_WORKER_URL="" VL_WORKER_PORT=""
+t_begin "exposed_urls.port=1 never becomes a bind port; resolution defers to sandbox env"
+VL_RUNTIME_URL="" VL_WORKER_URL="" VL_WORKER_PORT="" VL_WORKER_NAME="" VL_WORKER_CANDIDATES=""
 worker_urls='[{"name":"WORKER_1","url":"https://worker.example","port":1}]'
-vl_cloud_parse_urls "$worker_urls" "18773"
-if [[ "$VL_WORKER_URL" == "https://worker.example" && "$VL_WORKER_PORT" == "18773" ]]; then
+vl_cloud_parse_urls "$worker_urls" ""
+if [[ "$VL_WORKER_URL" == "https://worker.example" && "$VL_WORKER_NAME" == "WORKER_1" && -z "$VL_WORKER_PORT" ]] \
+  && [[ "$VL_WORKER_CANDIDATES" == *"WORKER_1|https://worker.example|"* ]]; then
   t_ok
 else
-  t_fail "url=$VL_WORKER_URL port=$VL_WORKER_PORT"
+  t_fail "url=$VL_WORKER_URL port=$VL_WORKER_PORT name=$VL_WORKER_NAME cand=$VL_WORKER_CANDIDATES"
 fi
+
+t_begin "missing exposed_urls.port keeps port empty (no 18773 guess, no label parse)"
+VL_RUNTIME_URL="" VL_WORKER_URL="" VL_WORKER_PORT="" VL_WORKER_NAME="" VL_WORKER_CANDIDATES=""
+worker_urls='[{"name":"WORKER_1","url":"https://worker.example"}]'
+vl_cloud_parse_urls "$worker_urls" ""
+if [[ "$VL_WORKER_URL" == "https://worker.example" && -z "$VL_WORKER_PORT" ]]; then t_ok; else t_fail "url=$VL_WORKER_URL port=$VL_WORKER_PORT"; fi
 
 t_begin "preferred worker port is selected from multiple exposed workers"
-VL_RUNTIME_URL="" VL_WORKER_URL="" VL_WORKER_PORT=""
+VL_RUNTIME_URL="" VL_WORKER_URL="" VL_WORKER_PORT="" VL_WORKER_NAME="" VL_WORKER_CANDIDATES=""
 worker_urls='[{"name":"WORKER_19001","url":"https://worker-a.example","port":19001},{"name":"WORKER_18773","url":"https://worker-b.example","port":18773}]'
 vl_cloud_parse_urls "$worker_urls" "18773"
 if [[ "$VL_WORKER_URL" == "https://worker-b.example" && "$VL_WORKER_PORT" == "18773" ]]; then
@@ -145,6 +162,13 @@ if [[ "$VL_WORKER_URL" == "https://worker-b.example" && "$VL_WORKER_PORT" == "18
 else
   t_fail "url=$VL_WORKER_URL port=$VL_WORKER_PORT"
 fi
+
+t_begin "vl_worker_resolve_port trusts override > exposed_urls.port and rejects privileged values"
+VL_RT_STDOUT=""
+r1="$(VOIDLINK_WORKER_PORT=13000 vl_worker_resolve_port WORKER_1 12000)"
+r2="$(VOIDLINK_WORKER_PORT=22 vl_worker_resolve_port WORKER_1 12000)"
+r3="$(VOIDLINK_WORKER_PORT=22 vl_worker_resolve_port WORKER_1 1)"
+if [[ "$r1" == "13000" && "$r2" == "12000" && -z "$r3" ]]; then t_ok; else t_fail "r1=$r1 r2=$r2 r3=$r3"; fi
 
 echo "== Unit 2: redaction, key sanitization, URL allowlist & numeric helpers =="
 

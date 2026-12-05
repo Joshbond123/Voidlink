@@ -177,6 +177,7 @@ class CloudState:
         self.flags = {
             "force_v0": os.environ.get("VL_MOCK_FORCE_V0") == "1",
             "worker_down": False,
+            "worker_omit_port": os.environ.get("VL_MOCK_WORKER_OMIT_PORT") == "1",
             "runtime_down": False,
             "drop_ws_count": 0,
             "start_delay_polls": int(os.environ.get("VL_MOCK_START_DELAY_POLLS", "1")),
@@ -245,7 +246,10 @@ class CloudState:
             "exposed_urls": [
                 {"name": "AGENT_SERVER", "url": vm["agent_url"], "port": 8000},
                 {"name": "VSCODE", "url": vm["agent_url"] + "/vscode", "port": 8001},
-                {"name": f"WORKER_{vm['worker_port']}", "url": vm["worker_url"], "port": vm["worker_port"]},
+                # Production shape: WORKER_1 is an ingress label; the listen port is separate.
+                {"name": "WORKER_1", "url": vm["worker_url"]}
+                if CLOUD.flags["worker_omit_port"]
+                else {"name": "WORKER_1", "url": vm["worker_url"], "port": vm["worker_port"]},
             ] if running else [],
             "created_at": vm["created_at"],
         }
@@ -595,6 +599,8 @@ class Handler(BaseHTTPRequestHandler):
                 "VL_MOCK_VM_DIR": vm["vm_dir"],
                 "VL_MOCK_FSROOT": vm["fsroot"],
                 "VL_WORKSPACE_DIR": vm["project_dir"],
+                # OpenHands injects WORKER_<n> = in-sandbox listen port (authoritative).
+                "WORKER_1": str(vm["worker_port"]),
             }
             if os.environ.get("VL_MOCK_DISABLE_SUDO") == "1":
                 env["VL_AGENT_DISABLE_SUDO"] = "1"

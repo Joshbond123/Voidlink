@@ -2445,6 +2445,16 @@ def main():
         print(AGENT_VERSION)
         return 0
 
+    # A WORKER_<n> ingress label is not a port: WORKER_1 usually routes to e.g. 12000.
+    # Binding a privileged port such as TCP/1 can only succeed by accident and is never
+    # reachable through the Worker proxy, so fail loudly instead of silently misbinding.
+    if not (1024 <= args.port <= 65535):
+        sys.stderr.write(
+            f"vl_agent: refusing listen port {args.port} (must be 1024-65535; "
+            "resolve the port from exposed_urls.port or the sandbox WORKER_<n> env var)\n"
+        )
+        return 2
+
     token = os.environ.get("VL_AGENT_TOKEN", "").strip()
     if not token and args.token_file and os.path.exists(args.token_file):
         token = read_text(args.token_file).strip()
@@ -2464,7 +2474,13 @@ def main():
     os.chmod(os.path.join(state_dir, "agent.pid"), 0o600)
 
     threading.Thread(target=reap_loop, daemon=True).start()
-    srv = AgentServer((args.bind, args.port), Handler)
+    try:
+        srv = AgentServer((args.bind, args.port), Handler)
+    except OSError as exc:
+        sys.stderr.write(f"vl_agent: cannot bind {args.bind}:{args.port}: {exc}\n")
+        return 3
+    pathlib.Path(state_dir, "agent.port").write_text(str(args.port), encoding="ascii")
+    os.chmod(os.path.join(state_dir, "agent.port"), 0o600)
 
     def stop(_sig, _frm):
         threading.Thread(target=srv.shutdown, daemon=True).start()
@@ -2487,6 +2503,10 @@ def main():
             pass
         try:
             os.unlink(os.path.join(state_dir, "agent.pid"))
+        except OSError:
+            pass
+        try:
+            os.unlink(os.path.join(state_dir, "agent.port"))
         except OSError:
             pass
     return 0

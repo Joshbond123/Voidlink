@@ -15,41 +15,49 @@ VL_CLOUD_LAST_DETAIL=""
 readonly VL_TITLE_PREFIX="VOIDLINK Computer"
 readonly VL_AGENT_PORT_DEFAULT="18773"
 
-# Parse exposed_urls JSON array -> sets VL_RUNTIME_URL, VL_WORKER_URL, VL_WORKER_PORT.
+# Parse exposed_urls JSON array -> sets VL_RUNTIME_URL, VL_WORKER_NAME/URL/PORT and
+# VL_WORKER_CANDIDATES.
+#
+# WORKER_<n> is an ingress *label* (WORKER_1 -> https://work-1-.../), never a port.
+# The authoritative listen port is exposed_urls[].port (e.g. 12000). When a runtime
+# omits it, VL_WORKER_PORT stays empty and lib/transport.sh resolves the port from
+# the sandbox's own WORKER_<n> environment variable before binding. Falling back to
+# the label would make vl_agent bind TCP/1, which the Worker proxy cannot reach.
 vl_cloud_parse_urls() {
   local urls_json="${1:-[]}" preferred_port="${2:-${VOIDLINK_WORKER_PORT:-}}"
+  VL_EXPOSED_URLS_JSON="$urls_json"
   VL_RUNTIME_URL="$(jq -r '[.[]? | select(.name == "AGENT_SERVER") | .url][0] // ""' <<< "$urls_json" | sed 's:/*$::')"
   VL_WORKER_URL=""
   VL_WORKER_PORT=""
+  VL_WORKER_NAME=""
+  VL_WORKER_CANDIDATES=""
 
-  # WORKER_<n> is a URL label; use exposed_urls.port for the in-sandbox bind port.
-  # Some OpenHands runtimes label the URL WORKER_1 while exposing a different
-  # non-privileged listen port. Parsing the label as the port makes vl_agent
-  # attempt to bind TCP/1 and prevents the worker HTTPS probe from succeeding.
-  local name url port p suffix fallback
-  fallback="$preferred_port"
-  if [[ ! "$fallback" =~ ^[0-9]{1,5}$ ]] || (( 10#$fallback < 1024 || 10#$fallback > 65535 )); then
-    fallback="$VL_AGENT_PORT_DEFAULT"
-  fi
+  local name url port p
+  local first_name="" first_url="" first_port=""
+  local pick_name="" pick_url="" pick_port=""
+  vl_port_valid "$preferred_port" || preferred_port=""
 
   while IFS=$'\t' read -r name url port; do
     [[ -n "$name" && -n "$url" ]] || continue
-    p="$port"
-    if [[ ! "$p" =~ ^[0-9]{1,5}$ ]] || (( 10#$p < 1024 || 10#$p > 65535 )); then
-      suffix="${name#WORKER_}"
-      if [[ "$suffix" =~ ^[0-9]{1,5}$ ]] && (( 10#$suffix >= 1024 && 10#$suffix <= 65535 )); then
-        p="$suffix"
-      else
-        # Never bind a privileged/invalid port based only on the URL label.
-        p="$fallback"
-      fi
+    url="${url%/}"
+    p=""
+    vl_port_valid "$port" && p="$port"
+    VL_WORKER_CANDIDATES+="${name}|${url}|${p}"$'\n'
+    [[ -n "$first_name" ]] || { first_name="$name"; first_url="$url"; first_port="$p"; }
+    if [[ -n "$p" && -z "$pick_name" ]]; then
+      pick_name="$name"; pick_url="$url"; pick_port="$p"
     fi
-    if [[ -z "$VL_WORKER_URL" ]] || { [[ -n "$preferred_port" ]] && [[ "$p" == "$preferred_port" ]]; }; then
-      VL_WORKER_URL="${url%/}"
-      VL_WORKER_PORT="$p"
-      [[ -n "$preferred_port" && "$p" == "$preferred_port" ]] && break
+    if [[ -n "$p" && -n "$preferred_port" && "$p" == "$preferred_port" ]]; then
+      pick_name="$name"; pick_url="$url"; pick_port="$p"
+      break
     fi
-  done < <(jq -r '.[]? | select(.name | startswith("WORKER_")) | [.name, .url, (.port // "") | tostring] | @tsv' <<< "$urls_json" 2>/dev/null)
+  done < <(jq -r '.[]? | select(.name | startswith("WORKER_")) | [.name, .url, (.port // "" | tostring)] | @tsv' <<< "$urls_json" 2>/dev/null)
+
+  if [[ -n "$pick_name" ]]; then
+    VL_WORKER_NAME="$pick_name"; VL_WORKER_URL="$pick_url"; VL_WORKER_PORT="$pick_port"
+  elif [[ -n "$first_name" ]]; then
+    VL_WORKER_NAME="$first_name"; VL_WORKER_URL="$first_url"; VL_WORKER_PORT="$first_port"
+  fi
 }
 
 # Load v1 CloudSandboxInfo JSON object into globals.
@@ -63,7 +71,7 @@ vl_cloud_load_sandbox_json() {
   sk="$(jq -r '.session_api_key // ""' <<< "$obj")"
   [[ -z "$sk" || "$sk" == "null" ]] || VL_SESSION_KEY="$sk"
   urls="$(jq -c '.exposed_urls // []' <<< "$obj")"
-  vl_cloud_parse_urls "$urls" "${VOIDLINK_WORKER_PORT:-$VL_AGENT_PORT_DEFAULT}"
+  vl_cloud_parse_urls "$urls" "${VOIDLINK_WORKER_PORT:-}"
 }
 
 # GET /api/v1/sandboxes?id=<id> -> loads sandbox on stdout as JSON.
@@ -505,6 +513,9 @@ vl_v0_load_conv() {
   esac
   [[ "$rst" == *ERROR* ]] && VL_SANDBOX_STATUS="ERROR"
   hosts="$(vl_cloud_get "$VOIDLINK_API_BASE/api/conversations/$(vl_urlencode "$VL_CONVERSATION_ID")/web-hosts" 15 1 2>/dev/null || true)"
+  VL_WORKER_NAME=""
+  VL_WORKER_PORT=""
+  VL_WORKER_CANDIDATES=""
   if jq -e '.hosts | type == "object"' <<< "$hosts" >/dev/null 2>&1; then
     while IFS=$'\t' read -r url port; do
       [[ -n "$url" ]] || continue
@@ -513,12 +524,16 @@ vl_v0_load_conv() {
       fi
       if [[ -z "$first_worker" && "$port" != "3000" && "$port" != "3001" && "$port" != "8000" ]]; then
         first_worker="${url%/}"
-        VL_WORKER_PORT="$port"
+        vl_port_valid "$port" && VL_WORKER_PORT="$port"
+        VL_WORKER_CANDIDATES+="WORKER_1|${url%/}|${VL_WORKER_PORT}"$'\n'
       fi
     done < <(jq -r '.hosts | to_entries[] | [.key, (.value|tostring)] | @tsv' <<< "$hosts")
   fi
   if [[ -n "$first_agent" ]]; then VL_RUNTIME_URL="$first_agent"; fi
-  if [[ -n "$first_worker" ]]; then VL_WORKER_URL="$first_worker"; fi
+  if [[ -n "$first_worker" ]]; then
+    VL_WORKER_URL="$first_worker"
+    [[ -n "${VL_WORKER_CANDIDATES:-}" ]] || VL_WORKER_CANDIDATES="WORKER_1|${first_worker}|${VL_WORKER_PORT:-}"$'\n'
+  fi
 }
 
 vl_v0_inspect() {
