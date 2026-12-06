@@ -49,6 +49,18 @@ vl_ws_client_py_path() {
   printf '%s/ws_client.py' "$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
 }
 
+# websocat gained --autoreconnect-delay-millis in 1.9; older builds abort on unknown flags.
+vl_ws_websocat_has_reconnect() {
+  if [[ -z "${VL_WS_WEBSOCAT_RECONNECT:-}" ]]; then
+    if websocat --help 2>&1 | grep -q -- '--autoreconnect-delay-millis'; then
+      VL_WS_WEBSOCAT_RECONNECT=1
+    else
+      VL_WS_WEBSOCAT_RECONNECT=0
+    fi
+  fi
+  [[ "$VL_WS_WEBSOCAT_RECONNECT" == "1" ]]
+}
+
 # websocat gained --ping-interval/--ping-timeout in 1.8; older builds abort on unknown flags.
 vl_ws_websocat_has_ping() {
   if [[ -z "${VL_WS_WEBSOCAT_PING:-}" ]]; then
@@ -450,6 +462,54 @@ vl_worker_wait_health() {
   return 1
 }
 
+# Remember the verified agent coordinates so the next launch can skip provisioning.
+vl_bridge_cache_save() {
+  local sha="$1"
+  [[ -n "${VL_SANDBOX_ID:-}" && -n "${VL_WORKER_URL:-}" ]] || return 0
+  vl_state_merge "$(jq -nc --arg s "$VL_SANDBOX_ID" --arg a "$sha" --arg n "${VL_WORKER_NAME:-WORKER_1}" \
+    --argjson p "${VL_WORKER_PORT:-0}" --arg u "${VL_WORKER_URL%/}" \
+    '{cache_sandbox:$s, agent_sha:$a, worker_name:$n, worker_port:$p, worker_url:$u}')" >/dev/null 2>&1 || true
+}
+
+# One exec + one HTTP round-trip: reuse the agent verified for this exact sandbox.
+# Returns non-zero so the caller falls through to full bootstrap.
+vl_bridge_fast_resume() {
+  local sha="$1" tok name port url
+  [[ -n "${VL_SANDBOX_ID:-}" ]] || return 1
+  [[ "$(vl_state_get cache_sandbox "")" == "$VL_SANDBOX_ID" ]] || return 1
+  [[ "$(vl_state_get agent_sha "")" == "$sha" ]] || return 1
+  name="$(vl_state_get worker_name WORKER_1)"
+  port="$(vl_state_get worker_port "")"
+  url="$(vl_state_get worker_url "")"
+  vl_port_valid "$port" || return 1
+  [[ -n "$url" ]] || return 1
+  VL_WORKER_NAME="$name"
+  VL_WORKER_PORT="$port"
+  VL_WORKER_URL="${url%/}"
+  vl_rt_exec 'printf "%s\n%s\n" "$(cat "$HOME/.local/state/voidlink/bridge_token" 2>/dev/null || true)" "$(cat "$HOME/.local/state/voidlink/disk_id" 2>/dev/null || true)"' "" 10 >/dev/null 2>&1 || true
+  tok="$(printf '%s\n' "$VL_RT_STDOUT" | sed -n 1p | tr -d '\r\n')"
+  local cur_disk saved_disk
+  cur_disk="$(printf '%s\n' "$VL_RT_STDOUT" | sed -n 2p | tr -d '\r\n ')"
+  saved_disk="$(vl_state_get disk_id "")"
+  if [[ -n "$saved_disk" && "$cur_disk" != "$saved_disk" ]]; then
+    VL_DISK_FRESH=1
+    vl_log WARN "Sandbox container was replaced by the platform: previous disk is gone"
+    return 1
+  fi
+  if [[ -z "$cur_disk" ]]; then
+    cur_disk="$(openssl rand -hex 16 2>/dev/null || printf '%s-%s' "$(vl_now)" "$$")"
+    vl_rt_exec "umask 077; printf '%s' '$cur_disk' > \"\$HOME/.local/state/voidlink/disk_id\"" "" 10 >/dev/null 2>&1 || true
+  fi
+  [[ "$cur_disk" == "$saved_disk" ]] || vl_state_merge "$(jq -nc --arg d "$cur_disk" '{disk_id:$d}')" >/dev/null 2>&1 || true
+  [[ "$tok" =~ ^[0-9a-f]{64}$ ]] || return 1
+  VL_BRIDGE_TOKEN="$tok"
+  VL_BRIDGE_BASIC="$(printf 'voidlink:%s' "$tok" | vl_base64_encode)"
+  VL_BRIDGE_AUTH_PLAIN="voidlink:$tok"
+  vl_worker_wait_health || return 1
+  vl_log INFO "Reused healthy vl_agent on ${VL_WORKER_NAME}:${VL_WORKER_PORT} (no provisioning)"
+  return 0
+}
+
 # Bootstrap/upgrade vl_agent inside the running sandbox via agent-server.
 # Token is written inside the sandbox (0600) and passed via --token-file (never argv).
 # Reuses an already-running compatible agent so detached PTYs and sshd survive Termux restarts.
@@ -458,6 +518,10 @@ vl_bridge_bootstrap() {
   src="$(vl_agent_source_path)"
   [[ -f "$src" ]] || { VL_LAST_HTTP_ERROR="vl_agent source missing at $src"; return 1; }
   local_sha="$(vl_sha256_file "$src")"
+
+  if vl_bridge_fast_resume "$local_sha"; then
+    return 0
+  fi
 
   # Candidate ingresses: explicit override first, then every WORKER_* from exposed_urls.
   local -a candidates=()
@@ -478,27 +542,46 @@ vl_bridge_bootstrap() {
     return 1
   fi
 
-  vl_rt_exec 'command -v python3 || command -v python || true' "" 10 >/dev/null 2>&1 || true
-  py_bin="$(printf '%s' "$VL_RT_STDOUT" | head -n1 | tr -d '\r\n ')"
+  # One round-trip for python, home, state dir and the installed agent hash.
+  vl_rt_exec 'P=$(command -v python3 || command -v python || true); printf "%s\n%s\n%s\n%s\n" "$P" "$HOME" "$(cat "$HOME/.local/state/voidlink/vl_agent.sha256" 2>/dev/null || true)" "$(cat "$HOME/.local/state/voidlink/disk_id" 2>/dev/null || true)"; umask 077; mkdir -p "$HOME/.local/state/voidlink"; chmod 700 "$HOME/.local/state/voidlink"' "" 15 >/dev/null 2>&1 || true
+  py_bin="$(printf '%s\n' "$VL_RT_STDOUT" | sed -n 1p | tr -d '\r\n ')"
+  VL_REMOTE_HOME="$(printf '%s\n' "$VL_RT_STDOUT" | sed -n 2p | tr -d '\r\n ')"
+  VL_AGENT_INSTALLED_SHA="$(printf '%s\n' "$VL_RT_STDOUT" | sed -n 3p | tr -d '\r\n ')"
+  local cur_disk saved_disk
+  cur_disk="$(printf '%s\n' "$VL_RT_STDOUT" | sed -n 4p | tr -d '\r\n ')"
+  saved_disk="$(vl_state_get disk_id "")"
+  if [[ -z "$cur_disk" ]]; then
+    # Marker absent: either a first-ever bootstrap or a wiped writable layer.
+    cur_disk="$(openssl rand -hex 16 2>/dev/null || printf '%s-%s' "$(vl_now)" "$$")"
+    vl_rt_exec "umask 077; printf '%s' '$cur_disk' > \"\$HOME/.local/state/voidlink/disk_id\"" "" 10 >/dev/null 2>&1 || true
+    if [[ -n "$saved_disk" ]]; then
+      VL_DISK_FRESH=1
+      vl_log WARN "Sandbox disk marker vanished: writable layer was reset (packages, files lost)"
+    fi
+  elif [[ -n "$saved_disk" && "$cur_disk" != "$saved_disk" ]]; then
+    # Same sandbox id, different writable layer: the platform replaced the container.
+    VL_DISK_FRESH=1
+    vl_log WARN "Sandbox container was replaced by the platform: previous disk (packages, files) is gone"
+  fi
+  if [[ -n "$cur_disk" && "$cur_disk" != "$saved_disk" ]]; then
+    vl_state_merge "$(jq -nc --arg d "$cur_disk" '{disk_id:$d}')" >/dev/null 2>&1 || true
+  fi
   if [[ -z "$py_bin" ]]; then
     VL_LAST_HTTP_KIND="no_python"
     VL_LAST_HTTP_ERROR="Sandbox has no python3 binary required by vl_agent"
     return 1
   fi
 
-  local remote_home
-  remote_home="$(vl_remote_home)" || return 1
+  local remote_home="${VL_REMOTE_HOME:-}"
+  if [[ ! "$remote_home" =~ ^/[A-Za-z0-9._/+@-]+$ ]]; then
+    remote_home="$(vl_remote_home)" || return 1
+  fi
   remote_dir="${remote_home%/}/.local/state/voidlink"
   [[ "$remote_dir" == /* ]] || remote_dir="/.local/state/voidlink"
-  vl_rt_exec 'umask 077; mkdir -p "$HOME/.local/state/voidlink"; chmod 700 "$HOME/.local/state/voidlink"' "" 10 >/dev/null 2>&1 || {
-    VL_LAST_HTTP_ERROR="Cannot create ~/.local/state/voidlink inside sandbox"
-    return 1
-  }
 
   # Install/upgrade the agent binary when its hash differs.
   local need_install=0
-  vl_rt_exec 'cat "$HOME/.local/state/voidlink/vl_agent.sha256" 2>/dev/null || true' "" 10 >/dev/null 2>&1 || true
-  [[ "$(printf '%s' "$VL_RT_STDOUT" | tr -d '\r\n ')" == "$local_sha" ]] || need_install=1
+  [[ "${VL_AGENT_INSTALLED_SHA:-}" == "$local_sha" ]] || need_install=1
   if (( need_install )); then
     local staged="$remote_dir/vl_agent.new"
     vl_rt_upload "$src" "$staged" || {
@@ -552,8 +635,7 @@ vl_bridge_bootstrap() {
     cur_pid="$(vl_worker_running_pid)"
     if [[ "$cur_port" == "$port" ]] && vl_worker_agent_alive "$cur_pid" && vl_worker_wait_health; then
       vl_log INFO "Reused running vl_agent on sandbox port $port via ${VL_WORKER_URL}"
-      vl_state_merge "$(jq -nc --arg n "$VL_WORKER_NAME" --argjson p "$port" \
-        '{worker_name:$n, worker_port:$p}')" >/dev/null 2>&1 || true
+      vl_bridge_cache_save "$local_sha"
       return 0
     fi
 
@@ -584,8 +666,7 @@ vl_bridge_bootstrap() {
 
     if vl_worker_wait_health; then
       vl_log INFO "Verified vl_agent over ${VL_WORKER_URL} on sandbox port $port"
-      vl_state_merge "$(jq -nc --arg n "$VL_WORKER_NAME" --argjson p "$port" \
-        '{worker_name:$n, worker_port:$p}')" >/dev/null 2>&1 || true
+      vl_bridge_cache_save "$local_sha"
       return 0
     fi
     # A healthy agent left over from another controller may hold a different bridge token.
@@ -596,8 +677,7 @@ vl_bridge_bootstrap() {
       vl_worker_stop_agent
       if vl_worker_launch_agent "$port" "$remote_dir" "$py_bin" && vl_worker_wait_health; then
         vl_log INFO "Verified restarted vl_agent over ${VL_WORKER_URL} on sandbox port $port"
-        vl_state_merge "$(jq -nc --arg n "$VL_WORKER_NAME" --argjson p "$port" \
-          '{worker_name:$n, worker_port:$p}')" >/dev/null 2>&1 || true
+        vl_bridge_cache_save "$local_sha"
         return 0
       fi
     fi
@@ -641,10 +721,86 @@ vl_bridge_probe() {
   return 0
 }
 
+# Write the WS ProxyCommand helper + pinned known_hosts from the current VL_SSH_* values.
+vl_ssh_write_transport() {
+  local auth_file="$VL_RUNTIME_DIR/ws_auth" proxy="$VL_RUNTIME_DIR/ws_proxy.sh"
+  [[ -n "${VL_SSH_HOST_PUB:-}" ]] || return 1
+  VL_KNOWN_HOSTS="$VL_RUNTIME_DIR/known_hosts"
+  printf 'voidlink-sandbox %s\n' "$VL_SSH_HOST_PUB" | vl_atomic_write "$VL_KNOWN_HOSTS" || return 1
+  printf '%s' "${VL_BRIDGE_AUTH_PLAIN:-voidlink:$VL_BRIDGE_TOKEN}" | vl_atomic_write "$auth_file" || return 1
+  local ws_kind js py tunnel_url
+  ws_kind="$(vl_ws_transport)" || return 1
+  js="$(vl_ws_client_js_path)"
+  py="$(vl_ws_client_py_path)"
+  tunnel_url="$(vl_ws_url "${VL_WORKER_URL%/}/ws/tunnel?port=${VL_SSH_PORT}")"
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'set -u\n'
+    printf 'IFS= read -r VL_AUTH < %q\n' "$auth_file"
+    printf 'VL_WS_BASIC="$(printf %%s "$VL_AUTH" | base64 | tr -d "\\r\\n")"\n'
+    printf 'export VL_WS_BASIC\n'
+    case "$ws_kind" in
+      websocat)
+        printf 'exec websocat -b -E -q'
+        vl_ws_websocat_has_ping && printf ' --ping-interval=20 --ping-timeout=45'
+        vl_ws_websocat_has_reconnect && printf ' --autoreconnect-delay-millis=250'
+        printf ' --basic-auth "$VL_AUTH" %q\n' "$tunnel_url"
+        ;;
+      python) printf 'exec python3 %q %q\n' "$py" "$tunnel_url" ;;
+      *)      printf 'exec node %q %q\n' "$js" "$tunnel_url" ;;
+    esac
+  } > "$proxy"
+  chmod 700 "$proxy"
+  VL_PROXY_SCRIPT="$proxy"
+  return 0
+}
+
+# Reuse the SSH coordinates verified for this same sandbox and re-verify them with one
+# real command. Avoids the /ssh/ensure POST (which can install/restart sshd) on every
+# reconnect while still proving the tunnel actually works.
+vl_ssh_try_cached() {
+  local want_root="${1:-0}"
+  [[ "$(vl_state_get ssh_sandbox "")" == "${VL_SANDBOX_ID:-}" ]] || return 1
+  [[ -n "${VL_SANDBOX_ID:-}" ]] || return 1
+  local port user fp host_pub root_ssh
+  port="$(vl_state_get ssh_port "")"
+  user="$(vl_state_get ssh_user "")"
+  fp="$(vl_state_get ssh_fingerprint "")"
+  host_pub="$(vl_state_get ssh_host_pub "")"
+  root_ssh="$(vl_state_get ssh_root 0)"
+  vl_port_valid "$port" || return 1
+  [[ -n "$user" && "$host_pub" =~ ^ssh-ed25519[[:space:]] ]] || return 1
+  [[ "$want_root" == "1" && "$root_ssh" != "1" ]] && return 1
+  VL_SSH_PORT="$port"
+  VL_SSH_USER="$user"
+  VL_SSH_FINGERPRINT="$fp"
+  VL_SSH_HOST_PUB="$host_pub"
+  VL_ROOT_SSH="$root_ssh"
+  vl_ssh_write_transport || return 1
+  local out
+  out="$(vl_ssh_exec "$VL_SSH_USER" 'printf VL_SSH_OK; id -u' 12 2>/dev/null || true)"
+  [[ "$out" == VL_SSH_OK* ]] || return 1
+  VL_SSH_READY=1
+  VL_SSH_STATUS_NOTE=""
+  vl_log INFO "Reused verified SSH tunnel (user=$VL_SSH_USER port=$VL_SSH_PORT)"
+  return 0
+}
+
+vl_ssh_cache_save() {
+  [[ -n "${VL_SANDBOX_ID:-}" && -n "${VL_SSH_HOST_PUB:-}" ]] || return 0
+  vl_state_merge "$(jq -nc --arg s "$VL_SANDBOX_ID" --arg p "$VL_SSH_PORT" --arg u "$VL_SSH_USER" \
+    --arg f "$VL_SSH_FINGERPRINT" --arg h "$VL_SSH_HOST_PUB" --arg r "${VL_ROOT_SSH:-0}" \
+    '{ssh_sandbox:$s, ssh_port:$p, ssh_user:$u, ssh_fingerprint:$f, ssh_host_pub:$h, ssh_root:$r}')" >/dev/null 2>&1 || true
+}
+
 # Provision loopback sshd inside sandbox + pin its REAL host key into tmpfs known_hosts.
 vl_bridge_ensure_ssh() {
   local want_root="${1:-0}" auto_install="${2:-1}" resp pubkey rb rr
   vl_ensure_controller_key || return 1
+  # Fast path: coordinates from a previous session on the same sandbox, re-verified live.
+  if [[ "${VL_SSH_CACHE_OK:-0}" == "1" ]] && vl_ssh_try_cached "$want_root"; then
+    return 0
+  fi
   pubkey="$(cat "$SSH_KEY_PATH.pub")"
   rb="false"; rr="false"
   (( auto_install )) && rb="true"
@@ -671,36 +827,7 @@ vl_bridge_ensure_ssh() {
     VL_SSH_STATUS_NOTE="Sandbox sshd did not return an Ed25519 host public key"
     return 1
   fi
-  VL_KNOWN_HOSTS="$VL_RUNTIME_DIR/known_hosts"
-  printf 'voidlink-sandbox %s\n' "$VL_SSH_HOST_PUB" | vl_atomic_write "$VL_KNOWN_HOSTS" || return 1
-
-  # Prepare token-reading WS ProxyCommand helper (0700) + 0600 credential file in tmpfs.
-  local auth_file="$VL_RUNTIME_DIR/ws_auth" proxy="$VL_RUNTIME_DIR/ws_proxy.sh"
-  printf '%s' "${VL_BRIDGE_AUTH_PLAIN:-voidlink:$VL_BRIDGE_TOKEN}" | vl_atomic_write "$auth_file" || return 1
-  local ws_kind js py
-  ws_kind="$(vl_ws_transport)" || return 1
-  js="$(vl_ws_client_js_path)"
-  py="$(vl_ws_client_py_path)"
-  local tunnel_url
-  tunnel_url="$(vl_ws_url "${VL_WORKER_URL%/}/ws/tunnel?port=${VL_SSH_PORT}")"
-  {
-    printf '#!/usr/bin/env bash\n'
-    printf 'set -u\n'
-    printf 'IFS= read -r VL_AUTH < %q\n' "$auth_file"
-    printf 'VL_WS_BASIC="$(printf %%s "$VL_AUTH" | base64 | tr -d "\\r\\n")"\n'
-    printf 'export VL_WS_BASIC\n'
-    case "$ws_kind" in
-      websocat)
-        printf 'exec websocat -b -E -q'
-        vl_ws_websocat_has_ping && printf ' --ping-interval=20 --ping-timeout=45'
-        printf ' --basic-auth "$VL_AUTH" %q\n' "$tunnel_url"
-        ;;
-      python) printf 'exec python3 %q %q\n' "$py" "$tunnel_url" ;;
-      *)      printf 'exec node %q %q\n' "$js" "$tunnel_url" ;;
-    esac
-  } > "$proxy"
-  chmod 700 "$proxy"
-  VL_PROXY_SCRIPT="$proxy"
+  vl_ssh_write_transport || return 1
 
   # Real end-to-end SSH probe through the WS tunnel before reporting SSH ready.
   local probe_out try
@@ -713,6 +840,7 @@ vl_bridge_ensure_ssh() {
   done
   if [[ "$probe_out" == VL_SSH_OK* ]]; then
     VL_SSH_READY=1
+    vl_ssh_cache_save
     vl_log INFO "Verified end-to-end SSH over WS tunnel (user=$VL_SSH_USER port=$VL_SSH_PORT fp=$VL_SSH_FINGERPRINT)"
     return 0
   fi
@@ -749,6 +877,7 @@ vl_ws_client_argv() {
       local -a f=(-b -E)
       [[ "${VL_WS_DEBUG:-0}" == "1" ]] && f+=(-v) || f+=(-q)
       vl_ws_websocat_has_ping && f+=(--ping-interval=20 --ping-timeout=45)
+      vl_ws_websocat_has_reconnect && f+=(--autoreconnect-delay-millis=250)
       printf '%s\0' websocat "${f[@]}" --basic-auth "$VL_BRIDGE_AUTH_PLAIN" "$ws_url"
       ;;
     node)
@@ -819,11 +948,19 @@ vl_ssh_exec() {
   [[ -n "${VL_PROXY_SCRIPT:-}" && -f "$VL_PROXY_SCRIPT" ]] || return 96
   local -a opts=()
   mapfile -t opts < <(vl_ssh_opts)
-  if vl_have timeout; then
-    timeout --preserve-status "$timeout" ssh -n "${opts[@]}" "${user}@voidlink-sandbox" -- "$(printf 'bash -lc %q' "$cmd")"
-  else
-    ssh -n "${opts[@]}" "${user}@voidlink-sandbox" -- "$(printf 'bash -lc %q' "$cmd")"
-  fi
+  local attempt rc=0
+  for attempt in 1 2; do
+    rc=0
+    if vl_have timeout; then
+      timeout --preserve-status "$timeout" ssh -n "${opts[@]}" "${user}@voidlink-sandbox" -- "$(printf 'bash -lc %q' "$cmd")" || rc=$?
+    else
+      ssh -n "${opts[@]}" "${user}@voidlink-sandbox" -- "$(printf 'bash -lc %q' "$cmd")" || rc=$?
+    fi
+    # 255 = ssh transport error (tunnel dropped, ingress blip). Retry once before failing.
+    (( rc == 255 && attempt == 1 )) || break
+    sleep 1
+  done
+  return "$rc"
 }
 
 # Real interactive SSH over WS tunnel (supports ~. detach, SFTP, port forwards).
@@ -831,9 +968,17 @@ vl_ssh_interactive() {
   local user="${1:-$VL_SSH_USER}"
   local -a opts=()
   mapfile -t opts < <(vl_ssh_opts)
+  local attempt t0 rc
   VL_CHILD_RUNNING=1
-  ssh -tt "${opts[@]}" -o EscapeChar='~' "${user}@voidlink-sandbox"
-  local rc=$?
+  for attempt in 1 2; do
+    t0="$(vl_now)"
+    rc=0
+    ssh -tt "${opts[@]}" -o EscapeChar='~' "${user}@voidlink-sandbox" || rc=$?
+    # Only retry a transport failure that happened before the session could be used.
+    (( rc == 255 && attempt == 1 && $(vl_now) - t0 <= 8 )) || break
+    printf '\n  %bVOIDLINK%b tunnel dropped — reconnecting (%d/2)…\n' "$C_CRIMSON$C_BOLD" "$C_RESET" "$(( attempt + 1 ))"
+    sleep 1
+  done
   VL_CHILD_RUNNING=0
   return "$rc"
 }

@@ -56,10 +56,14 @@ if [[ "${1:-}" == "install" ]]; then
 #   * -b/-E/-q/--ping-* are accepted; anything else is a hard argument error
 printf '%s\n' "$*" >> "${VL_HARNESS_WORK}/websocat_calls.log"
 basic=""; url=""
+if [[ "${1:-}" == "--help" ]]; then
+  printf 'websocat 1.13.0\n  --basic-auth <USER:PASSWORD>\n  --ping-interval <SECONDS>\n  --ping-timeout <SECONDS>\n  --autoreconnect-delay-millis <MILLIS>\n'
+  exit 0
+fi
 while (( $# )); do
   case "$1" in
     --basic-auth) basic="${2:-}"; shift 2 ;;
-    -b|-E|-q|--ping-interval=*|--ping-timeout=*) shift ;;
+    -b|-E|-q|--ping-interval=*|--ping-timeout=*|--autoreconnect-delay-millis=*) shift ;;
     --ping-interval|--ping-timeout) shift 2 ;;
     -*) printf 'websocat: error: unexpected argument %s\n' "$1" >&2; exit 2 ;;
     *) url="$1"; shift ;;

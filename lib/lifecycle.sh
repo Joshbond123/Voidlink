@@ -77,11 +77,17 @@ vl_connect_computer() {
   # Replacement / fresh sandbox after rotation: restore independent off-sandbox vault first.
   # Vault engines run inside the sandbox via vl_agent; defer honestly if bridge is down.
   local restored="none"
-  if (( ! bridge_ok )) && (( VL_WAS_ROTATED || force_new )) && [[ "${VL_VAULT_MODE:-none}" != "none" ]]; then
+  local disk_reset="${VL_DISK_FRESH:-0}"
+  if (( disk_reset )); then
+    vl_state_merge "$(jq -nc --arg t "$(vl_iso8601)" \
+      '{recovery_status:"CONTAINER_REPLACED", last_disk_reset_at:$t}')" >/dev/null 2>&1 || true
+    vl_log WARN "Sandbox disk was reset (container replaced); vault restore required for prior installs"
+  fi
+  if (( ! bridge_ok )) && (( VL_WAS_ROTATED || force_new || disk_reset )) && [[ "${VL_VAULT_MODE:-none}" != "none" ]]; then
     restored="deferred_no_bridge"
     vl_state_merge '{"recovery_status":"RESTORE_PENDING_BRIDGE"}' >/dev/null 2>&1 || true
     vl_log WARN "Vault auto-restore deferred until sandbox worker bridge is reachable"
-  elif (( auto_restore && bridge_ok )) && (( VL_WAS_ROTATED || force_new )); then
+  elif (( auto_restore && bridge_ok )) && (( VL_WAS_ROTATED || force_new || disk_reset )); then
     if [[ "${VL_VAULT_MODE:-none}" != "none" ]]; then
       if ! vl_vault_has_credentials && vl_has_tty && declare -F vl_spinner_stop >/dev/null 2>&1; then
         vl_spinner_stop ""
@@ -109,6 +115,9 @@ vl_connect_computer() {
   fi
 
   # Ensure optional SSH/SFTP transport (PTY over WS works even if sshd cannot install).
+  # Coordinates verified for this same sandbox are re-verified with one live command
+  # instead of re-running /ssh/ensure (which may reinstall/restart sshd every connect).
+  [[ "$(vl_state_get ssh_sandbox "")" == "${VL_SANDBOX_ID:-}" ]] && VL_SSH_CACHE_OK=1
   declare -F vl_spinner_update >/dev/null 2>&1 && vl_spinner_update "Verifying SSH/SFTP loopback tunnel & host key"
   local want_root_ssh=0
   [[ "${VL_ROOT_MODE:-none}" != "none" ]] && want_root_ssh=1
@@ -128,11 +137,22 @@ vl_connect_computer() {
   vl_platform_keepalive || true
   VL_LAST_KEEPALIVE_EPOCH="$(vl_now)"
 
+  # GitHub-backed persistence: a fresh disk / new sandbox restores the last snapshot.
+  local gh_restored=0
+  if vl_gh_enabled; then
+    declare -F vl_spinner_update >/dev/null 2>&1 && vl_spinner_update "Restoring sandbox state from GitHub"
+    if vl_gh_restore_if_needed; then
+      gh_restored=1
+    fi
+  fi
+
   local transport="pty-ws"
   (( VL_SSH_READY )) && transport="ssh-over-ws + pty-ws"
   (( bridge_ok )) || transport="agent-server (degraded: no PTY/SSH)"
   local rec_state="NONE"
-  if (( VL_WAS_ROTATED || force_new )); then
+  if (( gh_restored )); then
+    if (( VL_WAS_ROTATED || force_new )); then rec_state="PROVISIONED_FROM_GITHUB"; else rec_state="DISK_RESET_RESTORED"; fi
+  elif (( VL_WAS_ROTATED || force_new )); then
     case "$restored" in
       ok) rec_state="REPLACED_AND_RESTORED" ;;
       failed) rec_state="REPLACED_RESTORE_FAILED" ;;
@@ -141,9 +161,18 @@ vl_connect_computer() {
         if (( had_prev_sbx )); then rec_state="REPLACED_NEW"; else rec_state="PROVISIONED_NEW"; fi
         ;;
     esac
+  elif (( disk_reset )); then
+    case "$restored" in
+      ok) rec_state="DISK_RESET_RESTORED" ;;
+      failed) rec_state="DISK_RESET_RESTORE_FAILED" ;;
+      no_passphrase|deferred_no_bridge) rec_state="DISK_RESET_RESTORE_PENDING" ;;
+      *) rec_state="CONTAINER_REPLACED" ;;
+    esac
   elif [[ "$restored" == "none" ]]; then
     case "$prev_rec" in
       RESUMING|PAUSED) rec_state="RESUMED_OK" ;;
+      # A disk-reset notice is reported once; the next clean connect clears it.
+      CONTAINER_REPLACED|DISK_RESET_*) rec_state="NONE" ;;
       *) rec_state="$prev_rec" ;;
     esac
   fi
@@ -153,6 +182,9 @@ vl_connect_computer() {
     --argjson ep "$(vl_now)" \
     '{connection_status:"CONNECTED", transport:$tr, link_started_epoch:$ep, last_verified_at:$now,
       last_error_kind:"none", recovery_status:$rec}')" >/dev/null 2>&1 || true
+  if vl_gh_enabled; then
+    ( vl_gh_autosave_maybe >>"$LOG_FILE" 2>&1 & ) 2>/dev/null || true
+  fi
   if (( bridge_ok )); then
     VL_LINK_ESTABLISHED=1
     vl_bridge_probe >/dev/null 2>&1 || true
@@ -250,6 +282,12 @@ vl_pause_computer_safe() {
   fi
 
   vl_stop_watchdog
+  # Persist the sandbox to GitHub before it is parked so the next container can restore it.
+  if vl_gh_enabled; then
+    vl_log INFO "Taking pre-pause GitHub snapshot (reason=$reason)"
+    vl_gh_snapshot_create "Pre-pause ${reason}" >/dev/null 2>&1 || \
+      vl_log WARN "Pre-pause GitHub snapshot failed: ${VL_LAST_HTTP_ERROR}"
+  fi
   if [[ "${VL_VAULT_AUTO_ON_PAUSE:-0}" == "1" ]] && vl_vault_has_credentials; then
     vl_log INFO "Taking pre-pause off-sandbox snapshot (reason=$reason)"
     if ! vl_vault_backup "pre-pause-${reason}" 1; then

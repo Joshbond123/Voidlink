@@ -348,3 +348,59 @@ the Node client, so no test ever exercised websocat's real auth semantics.
 
 **Not verified here:** a physical Android handset. The websocat-only `PATH` run above is the closest
 available reproduction of the reported device; `pkg install websocat` itself still needs a device.
+
+## 9. v3.0.3 verification — GitHub persistence, faster connects & mobile dashboard (2026-12-06, UTC)
+
+This pass adds durable sandbox state on top of the v3.0.2 transport fixes. It also lands the
+startup/UI work requested after v3.0.2: quiet first launch, a code-drawn red wolf wallpaper,
+a mobile-first dashboard, and removal of idle auto-refresh.
+
+### 9.1 What changed
+
+- **GitHub-backed persistence (`lib/github.sh`, new).** Snapshots `$HOME`, `/opt`, `/usr/local`
+  and apt source lists into a private GitHub repository as release assets. Restores
+  automatically when the sandbox disk is reset or a new sandbox is provisioned; snapshots
+  before pause and on a 15-minute autosave interval; keeps the newest 3. The PAT stays on the
+  phone (`0600`), never in argv, logs or `state.json`; uploads to a public repo are refused.
+- **First-run flow.** After the OpenHands key, VOIDLINK prompts once for a GitHub PAT (blank
+  skips). `voidlink github status|setup|snapshot|restore|disable|forget` exposes the same
+  controls later.
+- **Warm reconnect.** Skips conversation restart, `/ssh/ensure` and agent re-upload when the
+  previous link is still provably alive; compares a sandbox `disk_id` to detect container
+  replacement without an extra round trip.
+- **UI.** Code-drawn red wolf sigil, compact/mobile HUD variants, stable dashboard with no idle
+  auto-refresh, and one-line startup instead of the repeated spinner wall.
+
+### 9.2 Suite results (executed locally on this tree)
+
+| Suite | Checks | Passed | Failed |
+|---|---:|---:|---:|
+| ShellCheck `-S warning` (all shell files) | — | — | **0 issues** |
+| Python `py_compile` / `node --check` | — | — | **0 issues** |
+| `tests/test_unit.sh` | 78 | 78 | 0 |
+| `tests/test_agent_protocol.py` | 38 | 37 | **1 (pre-existing flaky HMAC bit-flip test; reproduced on `a82c057`)** |
+| `tests/test_cloud_local.sh` | 13 | 13 | 0 |
+| `tests/test_installer.sh` | 9 | 9 | 0 |
+| `tests/test_wallpaper.sh` | 7 | 7 | 0 |
+| `tests/test_github_persist.sh` | 15 | 15 | 0 |
+| `tests/test_integration_pty.py` | 35 | 35 | 0 |
+
+The integration harness now sets `VOIDLINK_SKIP_GITHUB_PROMPT=1` so automated first-launch
+tests are not blocked by the new optional PAT prompt; the prompt itself is covered by the
+persistence suite and a manual first-run check.
+
+### 9.3 Live evidence (real OpenHands Cloud sandbox `7hNQc1gTNkuEbajOJT1gUx`)
+
+| Check | Result |
+|---|---|
+| Private repo create/reuse | `Joshbond123/voidlink-sandbox` created and reused |
+| Snapshot upload | 2 releases, assets `240,964,737 B` and `240,970,191 B`, state `uploaded` |
+| Snapshot state | `last_snapshot=vl-snapshot-…`, SHA-256 recorded, size recorded |
+| Root package install | `apt-get install figlet` as root → `/usr/bin/figlet` |
+| Persistence markers | `/opt/VOIDLINK_PERSIST_TEST.txt` and `$HOME/PERSIST_MARKER.txt` captured |
+| Restore marker | `$HOME/.local/state/voidlink/restored_from_github` written after restore |
+| Public-repo guard | Upload refused unless `VOIDLINK_GH_ALLOW_PUBLIC=1` |
+
+**Remaining caveat:** the snapshot archive can contain credentials (it includes `$HOME`).
+The code enforces a private repository by default; keep the persistence repo private.
+

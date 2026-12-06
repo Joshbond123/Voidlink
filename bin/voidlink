@@ -51,6 +51,8 @@ source "$VOIDLINK_LIB_DIR/auth.sh"
 source "$VOIDLINK_LIB_DIR/cloud.sh"
 # shellcheck source=lib/transport.sh
 source "$VOIDLINK_LIB_DIR/transport.sh"
+# shellcheck source=lib/github.sh
+source "$VOIDLINK_LIB_DIR/github.sh"
 # shellcheck source=lib/vault.sh
 source "$VOIDLINK_LIB_DIR/vault.sh"
 # shellcheck source=lib/provision.sh
@@ -85,6 +87,8 @@ USAGE
   voidlink replace [--yes]          Provision fresh sandbox & restore latest snapshot
   voidlink kali                     Install/enter Kali Linux rootfs inside the sandbox
   voidlink wallpaper [status]       Install/apply the VOIDLINK wallpaper (Termux:API)
+  voidlink github <status|setup|snapshot|restore|enable|disable>
+                                    GitHub-backed sandbox persistence (auto-restore)
   voidlink appearance               Wallpaper, boot persistence & terminal palette hub
   voidlink vault | lifecycle | ops | doctor | auth
                                     Open focused TUI hub / live diagnostics
@@ -221,6 +225,10 @@ vl_bootstrap_session() {
     vl_auth_prompt "${VL_AUTH_NOTICE:-}" || return 1
   fi
   VL_FIRST_AUTH="$first"
+  # First install: right after the OpenHands key, offer GitHub-backed persistence.
+  if (( first )) && [[ "${VOIDLINK_SKIP_GITHUB_PROMPT:-0}" != "1" ]] && ! vl_gh_enabled; then
+    vl_gh_setup_prompt || true
+  fi
   return 0
 }
 
@@ -273,7 +281,7 @@ vl_main() {
         if [[ "$action" == "dashboard" ]]; then
           case "$arg" in
             dashboard|ui) action="dashboard" ;;
-            connect|terminal|shell|ssh|exec|run|sftp|push|pull|pause|resume|backup|restore|replace|rotate|kali|vault|lifecycle|ops|doctor|auth|logout|status|self-check|wallpaper|appearance)
+            connect|terminal|shell|ssh|exec|run|sftp|push|pull|pause|resume|backup|restore|replace|rotate|kali|vault|lifecycle|ops|doctor|auth|logout|status|self-check|wallpaper|appearance|github)
               action="$arg"
               [[ "$action" == "shell" || "$action" == "ssh" ]] && action="terminal"
               [[ "$action" == "run" ]] && action="exec"
@@ -344,6 +352,30 @@ vl_main() {
       printf 'Local OpenHands credentials and controller state removed. Remote computer untouched.\n'
       return 0
       ;;
+    github)
+      case "${positional[0]:-status}" in
+        status)
+          if (( sub_json )); then vl_gh_status_json; else vl_gh_status_text; fi
+          return 0 ;;
+        setup|enable)   vl_gh_setup_prompt; return $? ;;
+        snapshot)
+          vl_bootstrap_session || return 0
+          if [[ -z "${VL_RUNTIME_URL:-}" || -z "${VL_SESSION_KEY:-}" ]]; then
+            vl_connect_computer 1 0 0 >/dev/null 2>&1 || { vl_notify ERROR "No live sandbox: ${VL_LAST_CONNECT_ERROR:-connect failed}"; return 1; }
+          fi
+          vl_gh_snapshot_create "${positional[1]:-Manual snapshot}"; return $? ;;
+        restore)
+          vl_bootstrap_session || return 0
+          if [[ -z "${VL_RUNTIME_URL:-}" || -z "${VL_SESSION_KEY:-}" ]]; then
+            vl_connect_computer 1 0 0 >/dev/null 2>&1 || { vl_notify ERROR "No live sandbox: ${VL_LAST_CONNECT_ERROR:-connect failed}"; return 1; }
+          fi
+          vl_gh_snapshot_restore "${positional[1]:-}"; return $? ;;
+        disable)        vl_state_merge '{"github_enabled":false}' >/dev/null 2>&1 || true
+                        vl_notify OK "GitHub persistence disabled (token kept)."; return 0 ;;
+        forget)         vl_gh_clear; vl_notify OK "GitHub token removed."; return 0 ;;
+        *) vl_usage >&2; return 64 ;;
+      esac
+      ;;
     wallpaper)
       if [[ "${positional[0]:-}" == "status" ]]; then
         vl_wallpaper_status
@@ -361,13 +393,14 @@ vl_main() {
       vl_bootstrap_session || return 0
       if [[ "${VL_FIRST_AUTH:-0}" == "1" ]]; then
         VL_AUTO_CONNECT_DONE=1
-        if vl_connect_computer 1 0 1; then
-          vl_watchdog_start || true
-          vl_notify OK "OpenHands computer online: ${VL_SANDBOX_ID:0:18} · root=${VL_ROOT_MODE}."
-          sleep 1
-        else
-          vl_notify WARN "Authenticated, but computer connect did not finish: ${VL_LAST_CONNECT_ERROR}"
-          sleep 2
+        # One concise line; the dashboard below shows the full status. A failed connect
+        # is reported in the dashboard (connection_status=ERROR + diagnostics), not as a
+        # wall of startup text.
+        if vl_has_tty && [[ -t 1 ]]; then
+          printf '  %b%s%b Connecting to OpenHands…\n' "$C_MUTED" "$G_PTR" "$C_RESET"
+        fi
+        if vl_connect_computer 1 0 1 >/dev/null 2>&1; then
+          vl_watchdog_start >/dev/null 2>&1 || true
         fi
       fi
       vl_dashboard

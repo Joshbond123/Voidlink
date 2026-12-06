@@ -50,6 +50,12 @@ declare -A VL_CMD_SHORT=(
   [12]="Exit"
 )
 
+# Narrow phones (3-column menu): labels that survive ~14 columns per cell.
+declare -A VL_CMD_TINY=(
+  [1]="Connect" [2]="Terminal" [3]="Exec" [4]="Disconnect" [5]="Auto-pause" [6]="Vault"
+  [7]="Packages" [8]="Replace" [9]="Reconnect" [10]="Diagnose" [11]="Security" [12]="Exit"
+)
+
 declare -A VL_CMD_DESC=(
   [1]="Provision/wake sandbox + verify live"
   [2]="PTY / root / SSH / SFTP / file copy"
@@ -477,6 +483,13 @@ vl_render_persistence_panel() {
   vl_kv "ROOT" "$(vl_root_badge "$rm")"
   vl_kv "INIT/CAPS" "${pid1}  ${C_MUTED}SYS_ADMIN:${capa} · Kali:${kali}${C_PANEL}"
   vl_kv "VAULT" "$vault_line"
+  local gh_line
+  if vl_gh_enabled; then
+    gh_line="${C_OK}${G_DOT_ON} $(vl_state_get github_repo "-")${C_PANEL} ${C_MUTED}$(vl_state_get github_last_snapshot_at "no snapshot yet" | cut -c1-16)${C_PANEL}"
+  else
+    gh_line="${C_MUTED}off — [6] → [8] enables auto-restore${C_PANEL}"
+  fi
+  vl_kv "GITHUB" "$gh_line"
   vl_kv "BACKUP" "${C_MUTED}$(vl_truncate "$(vl_state_get last_snapshot_at never)" $(( VL_W - 18 )))${C_PANEL}"
   vl_kv "RECOVERY" "${C_CYAN}$(vl_truncate "$rec" $(( VL_W - 18 )))${C_PANEL}"
   vl_panel_end
@@ -526,7 +539,7 @@ vl_render_quick_actions() {
 }
 
 vl_render_short_screen_hud() {
-  local conn sbx_st rm cpu mem_p worker ptys
+  local mode="${1:-0}" conn sbx_st rm cpu mem_p worker ptys
   conn="$(vl_state_get connection_status IDLE)"
   sbx_st="${VL_SANDBOX_STATUS:-NONE}"
   [[ "$conn" == "PAUSED" ]] && sbx_st="PAUSED"
@@ -538,9 +551,13 @@ vl_render_short_screen_hud() {
   ptys="$(printf '%s\n' "${VL_TERM_SESSIONS:-}" | grep -c . || true)"
   vl_panel_begin "VOIDLINK · OPENHANDS" "$(vl_telemetry_age_tag)"
   vl_panel_line "$(vl_conn_color "$conn")$(vl_truncate "$conn" 14)${C_PANEL} ${G_SEP} $(vl_state_badge "$sbx_st") ${G_SEP} ${C_ICE}root:${rm}${C_PANEL}"
-  vl_panel_line "${C_MUTED}worker:${worker} · $(vl_bridge_badge) ${C_MUTED}pty:${ptys}${C_PANEL}"
-  vl_panel_line "${C_MUTED}CPU ${cpu}% · MEM ${mem_p}% · IDLE $(vl_telem_get idle_s 0)s · VAULT ${VL_VAULT_MODE:-none}${C_PANEL}"
-  vl_panel_line "${C_CRIMSON}[1]${C_PANEL}Connect ${C_CRIMSON}[2]${C_PANEL}Term ${C_CRIMSON}[10]${C_PANEL}Diag ${C_CRIMSON}[6]${C_PANEL}Vault ${C_CRIMSON}[?]${C_PANEL}Help"
+  if (( mode >= 2 )); then
+    vl_panel_line "${C_MUTED}${worker} · $(vl_bridge_badge) ${C_MUTED}pty:${ptys} · CPU ${cpu}% · MEM ${mem_p}%${C_PANEL}"
+  else
+    vl_panel_line "${C_MUTED}worker:${worker} · $(vl_bridge_badge) ${C_MUTED}pty:${ptys}${C_PANEL}"
+    vl_panel_line "${C_MUTED}CPU ${cpu}% · MEM ${mem_p}% · IDLE $(vl_telem_get idle_s 0)s · VAULT ${VL_VAULT_MODE:-none}${C_PANEL}"
+    (( mode >= 1 )) || vl_panel_line "${C_CRIMSON}[1]${C_PANEL}Connect ${C_CRIMSON}[2]${C_PANEL}Term ${C_CRIMSON}[10]${C_PANEL}Diag ${C_CRIMSON}[6]${C_PANEL}Vault ${C_CRIMSON}[?]${C_PANEL}Help"
+  fi
   vl_panel_end
 }
 
@@ -602,6 +619,79 @@ vl_render_menu_grid() {
   vl_panel_end
 }
 
+# Two-column compact menu for phones (<25 rows) where the tall list cannot fit.
+vl_render_menu_compact() {
+  local cols="${1:-2}" rows cell_w r c idx cell line
+  (( cols < 2 )) && cols=2
+  (( cols > 3 )) && cols=3
+  rows=$(( (12 + cols - 1) / cols ))
+  cell_w=$(( (VL_W - 4 - (cols - 1)) / cols ))
+  vl_panel_begin "OPERATIONS" "1-12 ${G_SEP} r ${G_SEP} ?"
+  for (( r = 0; r < rows; r++ )); do
+    line=""
+    for (( c = 0; c < cols; c++ )); do
+      idx=$(( r + 1 + c * rows ))
+      cell=""
+      if (( idx <= 12 )); then
+        local label="${VL_CMD_SHORT[$idx]}" fmt=' %b[%2d]%b %s'
+        if (( cols == 3 )); then
+          label="${VL_CMD_TINY[$idx]}"
+          fmt=' %b[%d]%b %s'
+        fi
+        cell="$(printf "$fmt" "$C_CRIMSON$C_BOLD" "$idx" "$C_PANEL" "$label")"
+      fi
+      line+="$(vl_pad_text "$cell" "$cell_w")"
+      (( c < cols - 1 )) && line+="${C_GLOW}${G_V}${C_PANEL}"
+    done
+    vl_panel_line "$line"
+  done
+  vl_panel_end
+}
+
+# Emits a pre-rendered block (with its leading blank line) only when it fits the
+# remaining viewport rows, so short terminals never scroll the sigil off the top.
+vl_brand_rows() {
+  local w=$(( VL_W - 2 ))
+  (( VL_LINES < 24 || w < 40 )) && { printf 5; return; }
+  (( w < 60 )) && { printf 7; return; }
+  printf 9
+}
+
+VL_COMPACT_LAYOUT=0
+VL_ROWS_USED=0
+vl_emit_block() {
+  local block="$1" budget="$2" used="$3" n
+  [[ -n "$block" ]] || { VL_ROWS_USED="$used"; return 0; }
+  n="$(printf '%s\n' "$block" | wc -l)"
+  if (( used + 1 + n <= budget )); then
+    printf '\n%s\n' "$block"
+    VL_ROWS_USED=$(( used + 1 + n ))
+  else
+    VL_ROWS_USED="$used"
+  fi
+}
+
+# Compact dashboard for phone viewports: banner + dense HUD + key menu, sized to fit.
+vl_render_compact_layout() {
+  # Phone viewports: the banner is 5 rows, so pick the densest HUD/menu that still
+  # leaves two rows for the prompt instead of scrolling the sigil off the top.
+  local brand_rows budget
+  brand_rows="$(vl_brand_rows)"
+  budget=$(( VL_LINES - 4 - brand_rows - 2 ))   # prompt block + banner + menu borders
+  local hud_mode=0 menu_cols=2 hud_rows=6 menu_rows=6
+  (( budget < hud_rows + menu_rows )) && hud_mode=1 && hud_rows=5
+  (( budget < hud_rows + menu_rows )) && hud_mode=2 && hud_rows=4
+  if (( budget < hud_rows + menu_rows && VL_W >= 44 )); then
+    menu_cols=3
+    menu_rows=4
+  fi
+  VL_COMPACT_LAYOUT=1
+  vl_render_short_screen_hud "$hud_mode"
+  if (( VL_LINES >= 18 )) && (( hud_rows + menu_rows <= budget )); then
+    vl_render_menu_compact "$menu_cols"
+  fi
+}
+
 vl_render_dashboard() {
   vl_clear
   vl_boot_scan || true
@@ -614,22 +704,42 @@ vl_render_dashboard() {
     use_grid=1
   fi
 
-  (( VL_LINES < 19 )) || printf '\n'
+  (( VL_LINES < 24 )) || printf '\n'
   if (( VL_LINES < 25 )); then
-    vl_render_short_screen_hud
+    # Phone viewports: the banner is 5 rows, so pick the densest HUD/menu that still
+    # leaves two rows for the prompt instead of scrolling the sigil off the top.
+    local brand_rows budget
+    brand_rows="$(vl_brand_rows)"
+    budget=$(( VL_LINES - 3 - brand_rows - 2 ))   # prompt block + banner + menu borders
+    local hud_mode=0 menu_cols=2 hud_rows=6 menu_rows=6
+    (( budget < hud_rows + menu_rows )) && hud_mode=1 && hud_rows=5
+    (( budget < hud_rows + menu_rows )) && hud_mode=2 && hud_rows=4
+    if (( budget < hud_rows + menu_rows && VL_W >= 44 )); then
+      menu_cols=3
+      menu_rows=4
+    fi
+    vl_render_short_screen_hud "$hud_mode"
+    if (( VL_LINES >= 18 )) && (( hud_rows + menu_rows <= budget )); then
+      vl_render_menu_compact "$menu_cols"
+    fi
   elif (( VL_COLS >= 82 )); then
     local avail=$(( VL_W > 96 ? 97 : VL_COLS )) lw rw
     lw=$(( (avail - 3) / 2 ))
     rw=$(( avail - 3 - lw ))
+    local budget=$(( VL_LINES - 3 )) brand_rows blk
+    brand_rows="$(vl_brand_rows)"
     vl_render_side_by_side "$lw" "$rw" 1 vl_render_connection_panel vl_render_metrics_panel
+    VL_ROWS_USED=$(( brand_rows + 1 + 9 ))
     if (( VL_LINES >= 34 )); then
-      printf '\n'
-      vl_render_side_by_side "$lw" "$rw" 1 vl_render_terminals_panel vl_render_identity_panel
+      blk="$(vl_render_side_by_side "$lw" "$rw" 1 vl_render_terminals_panel vl_render_identity_panel)"
+      vl_emit_block "$blk" "$budget" "$VL_ROWS_USED"
     fi
     if (( VL_LINES >= 44 )); then
-      printf '\n'
-      vl_render_side_by_side "$lw" "$rw" 1 vl_render_persistence_panel vl_render_lifecycle_panel
+      blk="$(vl_render_side_by_side "$lw" "$rw" 1 vl_render_persistence_panel vl_render_lifecycle_panel)"
+      vl_emit_block "$blk" "$budget" "$VL_ROWS_USED"
     fi
+  elif (( VL_LINES < 41 )); then
+    vl_render_compact_layout
   else
     vl_render_connection_panel
     printf '\n'
@@ -647,9 +757,9 @@ vl_render_dashboard() {
       vl_render_lifecycle_panel
     fi
   fi
-    if (( VL_LINES >= 19 && VL_LINES < 37 )); then printf '\n'; fi
+    if (( VL_LINES >= 26 && VL_LINES < 37 )); then printf '\n'; fi
 
-  if (( VL_LINES >= 25 )); then
+  if (( VL_LINES >= 25 )) && (( ! VL_COMPACT_LAYOUT )); then
     if (( use_grid )); then
       vl_render_menu_grid
     else
@@ -729,10 +839,9 @@ vl_dashboard_read_input() {
       if (( VL_REDRAW )); then
         return 143
       fi
+      # Idle timeouts never redraw the dashboard: telemetry ages out in place and the
+      # prompt stays where the user left it. Only a real SIGWINCH requests a redraw.
       waited=$(( waited + slice ))
-      if (( waited >= 5 )); then
-        return 143   # idle & nothing typed -> caller refreshes telemetry & redraws cleanly
-      fi
       continue
     fi
     printf '\n' > /dev/tty 2>/dev/null || true
@@ -853,7 +962,14 @@ vl_menu_terminal() {
         printf '  %b▒▒ VOIDLINK REMOTE SESSION — all execution inside OpenHands sandbox ▒▒%b\n' "$C_CRIMSON" "$C_RESET"
         if [[ "$choice" == "1" ]]; then
           if (( VL_SSH_READY )); then
-            vl_ssh_interactive "${VL_SSH_USER}" || true
+            local ssh_rc=0
+            vl_ssh_interactive "${VL_SSH_USER}" || ssh_rc=$?
+            # 255 = transport failure (tunnel closed / broken pipe). Never drop the user
+            # back to the menu: continue in the reattachable PTY, which survives reconnects.
+            if (( ssh_rc == 255 )); then
+              vl_notify WARN "SSH tunnel dropped; continuing in the reattachable PTY (work preserved)."
+              vl_pty_interactive auto "" main || true
+            fi
           else
             vl_notify WARN "SSH unavailable (${VL_SSH_STATUS_NOTE:-unknown}); falling back to reattachable PTY."
             vl_pty_interactive auto "" main || true
@@ -862,7 +978,9 @@ vl_menu_terminal() {
           vl_pty_interactive auto "" main || true
         else
           if (( VL_SSH_READY && VL_ROOT_SSH )); then
-            vl_ssh_interactive root || vl_pty_interactive root "" root || true
+            local root_rc=0
+            vl_ssh_interactive root || root_rc=$?
+            (( root_rc == 255 )) && vl_pty_interactive root "" root || true
           else
             vl_pty_interactive root "" root || true
           fi

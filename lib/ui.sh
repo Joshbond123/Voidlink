@@ -138,7 +138,7 @@ vl_visible_len() {
     if (( VL_UTF8 )); then
       local g
       # Literal replacements (not a bracket byte-class) work in C and UTF-8 locales.
-      for g in '─' '│' '┌' '┐' '└' '┘' '├' '┤' '┬' '┴' '┼' '═' '║' '╔' '╗' '╚' '╝' '▒' '░' '▓' '▸' '▹' '●' '○' '◉' '◆' '·' '…'; do
+      for g in '─' '│' '┌' '┐' '└' '┘' '├' '┤' '┬' '┴' '┼' '═' '║' '╔' '╗' '╚' '╝' '▒' '░' '▓' '▸' '▹' '●' '○' '◉' '◆' '▲' '▼' '·' '…'; do
         s="${s//"$g"/x}"
       done
     fi
@@ -183,6 +183,17 @@ vl_repeat() {
   (( count <= 0 )) && { printf ''; return 0; }
   printf -v out '%*s' "$count" ''
   printf '%s' "${out// /$ch}"
+}
+
+# Frame animation is OPT-IN (VOIDLINK_ANIM=1). Default output is one concise line per
+# phase: a `\r`-rewrite lands as a new line in any captured/logged stream (Termux copy
+# buffer, `script`, tee), which is what flooded the terminal with spinner frames.
+vl_anim_ok() {
+  [[ "${VOIDLINK_ANIM:-0}" == "1" ]] || return 1
+  [[ "${TERM:-dumb}" != "dumb" ]] || return 1
+  [[ -t 1 ]] || return 1
+  vl_has_tty || return 1
+  return 0
 }
 
 vl_clear() {
@@ -264,6 +275,47 @@ vl_section_label() {
   printf '  %b%s%b\n' "$C_BLOOD$C_BOLD" "$text" "$C_RESET"
 }
 
+# Code-drawn VOIDLINK sigil: a crimson wolf head. Termux cannot render image
+# wallpapers inside the TUI, so the identity is drawn with box glyphs instead of
+# an asset file (the PNG is still used for the Android home screen).
+#   $1 = wide | mid | tiny
+vl_wolf_art() {
+  case "${1:-wide}" in
+    wide)
+      printf '%s\n' \
+        '   /\             /\   ' \
+        '  /  \___     ___/  \  ' \
+        ' /      \     /      \ ' \
+        '|   ◉   |  ▼  |   ◉   |' \
+        ' \      |     |      / ' \
+        '  \__  _\_____/_  __/  ' \
+        '     \/         \/     '
+      ;;
+    mid)
+      printf '%s\n' \
+        '  /\           /\  ' \
+        ' /  \_________/  \ ' \
+        '|  ◉   \ ▼ /   ◉  |' \
+        ' \      \_/      / ' \
+        '  \__/\_____/\__/  '
+      ;;
+    *)
+      printf '%s\n' \
+        ' /\   ◉▼◉   /\ ' \
+        '|   \  ▼  /   |' \
+        ' \___\_|_/___/ '
+      ;;
+  esac
+}
+
+# Renders one art row in wolf colours: outline crimson, eyes ice, muzzle ember.
+vl_wolf_line_color() {
+  local line="$1"
+  line="${line//◉/${C_ICE}◉${C_CRIMSON}}"
+  line="${line//▼/${C_EMBER}▼${C_CRIMSON}}"
+  printf '%s%s%s' "$C_CRIMSON" "$line" "$C_RESET"
+}
+
 # Deterministic ambient circuit-grid wallpaper row (pure bash, no external deps).
 # Renders a subtle obsidian grid with crimson traces and ice-cyan node pulses.
 vl_wallpaper_line() {
@@ -296,37 +348,73 @@ vl_wallpaper_line() {
 vl_render_wallpaper_banner() {
   local w=$(( VL_W - 2 ))
   (( w > 94 )) && w=94
-  local r=0
+  local variant="${VL_WOLF_FORCE:-wide}"
+  [[ -n "${VL_WOLF_FORCE:-}" ]] || { (( w < 60 )) && variant="mid"; }
+  [[ -n "${VL_WOLF_FORCE:-}" ]] || { (( w < 40 )) && variant="tiny"; }
+  local -a art=()
+  mapfile -t art < <(vl_wolf_art "$variant")
+
+  # ASCII fallback keeps the sigil readable on terminals without box glyphs.
+  if (( ! VL_UTF8 )); then
+    art=('  /\      /\  ' ' /  \____/  \ ' '|  o    o  |' ' \   \/   / ' '  \_/\/\_/  ')
+    [[ "$variant" == "tiny" ]] && art=(' /\ oVo /\ ' '|  \_/  |')
+  fi
+
+  local art_w=0 line vis
+  for line in "${art[@]}"; do
+    vis="$(vl_visible_len "$line")"
+    (( vis > art_w )) && art_w=$vis
+  done
+
   printf ' %b%s%s%s%b\n' "$C_GLOW" "$G_DTL" "$(vl_repeat "$G_DH" "$w")" "$G_DTR" "$C_RESET"
-  for r in 0 1 2; do
-    local bg_line=""
-    bg_line="$(vl_wallpaper_line "$w" "$r")"
-    if (( r == 1 )); then
-      # Center the brand lockup inside the wallpaper band.
-      local lockup="  VOIDLINK  "
-      local tag="OPENHANDS SANDBOX UPLINK"
-      (( VL_COLS < 68 )) && tag="SECURE UPLINK"
-      local right_tag="v${VOIDLINK_VERSION} "
-      local lp="  ${C_CRIMSON}${C_BOLD}${G_SCAN}${G_SCAN}${C_RESET}${C_BRIGHT}${C_BOLD} VOIDLINK ${C_RESET}${C_BORDER}${G_DV}${C_RESET} ${C_ICE}${tag}${C_RESET}"
-      local lvis rvis pad
-      lvis="$(vl_visible_len "$lp")"
-      rvis="$(vl_visible_len "$right_tag")"
-      pad=$(( w - lvis - rvis ))
-      (( pad < 1 )) && { lp="$(vl_truncate "$lp" $(( w - rvis - 1 )))"; lvis="$(vl_visible_len "$lp")"; pad=$(( w - lvis - rvis )); }
-      printf ' %b%s%b%b%*s%b%s%b%s%b\n' \
-        "$C_GLOW" "$G_DV" "$C_PANEL" "$lp" "$pad" "" "$C_MUTED" "$right_tag" "$C_GLOW" "$G_DV" "$C_RESET"
+
+  local tag="OPENHANDS SANDBOX UPLINK"
+  (( VL_COLS < 70 )) && tag="SANDBOX UPLINK"
+  local lockup="${C_BRIGHT}${C_BOLD}VOIDLINK${C_RESET}"
+  local sub="${C_MUTED}${tag}${C_RESET}"
+  local ver="${C_MUTED}v${VOIDLINK_VERSION}${C_RESET}"
+  local side=0
+  (( w >= art_w + 22 )) && side=1
+
+  local i row right_w pad right padded
+  for i in "${!art[@]}"; do
+    row="$(vl_wolf_line_color "$(vl_pad_text "${art[$i]}" "$art_w")")"
+    if (( side )); then
+      right_w=$(( w - art_w - 2 ))
+      case "$i" in
+        1) right="$lockup" ;;
+        2) right="$sub" ;;
+        3) right="$(vl_wallpaper_line "$right_w" "$i")" ;;
+        4) right="$ver" ;;
+        *) right="" ;;
+      esac
+      pad=$(( right_w - $(vl_visible_len "$right") ))
+      (( pad < 0 )) && pad=0
+      printf -v padded '%*s%s' "$pad" '' "$right"
+      printf ' %b%s%b %b%b%b\n' "$C_GLOW" "$G_DV" "$C_PANEL" "$row" "$padded" "$C_GLOW$G_DV$C_RESET"
     else
-      printf ' %b%s%b%s%b%s%b\n' "$C_GLOW" "$G_DV" "$C_PANEL" "$bg_line" "$C_GLOW" "$G_DV" "$C_RESET"
+      # Narrow band: keep the sigil left and fold the wordmark into the middle row.
+      right_w=$(( w - art_w - 3 ))
+      if (( i == 1 )); then
+        right="$(vl_truncate "${C_BRIGHT}${C_BOLD}VOIDLINK${C_RESET} ${C_MUTED}v${VOIDLINK_VERSION}${C_RESET}" "$right_w")"
+      else
+        right=""
+      fi
+      pad=$(( right_w - $(vl_visible_len "$right") ))
+      (( pad < 0 )) && pad=0
+      printf -v padded '%*s%s' "$pad" '' "$right"
+      printf ' %b%s%b %b %b%b\n' "$C_GLOW" "$G_DV" "$C_PANEL" "$row" "$padded" "$C_GLOW$G_DV$C_RESET"
     fi
   done
+
+
   printf ' %b%s%s%s%b\n' "$C_GLOW" "$G_DBL" "$(vl_repeat "$G_DH" "$w")" "$G_DBR" "$C_RESET"
 }
 
 # Subtle one-shot boot scanline (<0.35s), TTY-only and disabled with VOIDLINK_ANIM=0.
 vl_boot_scan() {
-  [[ "${VOIDLINK_ANIM:-1}" == "1" ]] || return 0
   [[ "${VOIDLINK_BOOT_SCAN_DONE:-0}" == "1" ]] && return 0
-  vl_has_tty || return 0
+  vl_anim_ok || return 0
   VOIDLINK_BOOT_SCAN_DONE=1
   local w=$(( VL_W > 64 ? 64 : VL_W )) i
   printf '\033[?25l' > /dev/tty 2>/dev/null || true
@@ -416,9 +504,11 @@ THEME
 }
 
 vl_render_brand() {
-  # Use the circuit-wallpaper header at every normal terminal size. The old
-  # wide-screen branch rendered only the ASCII logo, hiding the wallpaper.
-  if (( VL_LINES < 19 )); then
+  # Use the wolf header at every normal terminal size; on short phone screens the
+  # 3-row sigil keeps the dashboard inside the viewport (no scrolling/clipped head).
+  if (( VL_LINES < 24 )); then
+    VL_WOLF_FORCE=tiny vl_render_wallpaper_banner
+  elif (( VL_LINES < 19 )); then
     local left="  ${C_CRIMSON}${C_BOLD}${G_SCAN}${G_SCAN} VOIDLINK ${C_MUTED}v${VOIDLINK_VERSION} ${C_BORDER}${G_V} ${C_ICE}SECURE UPLINK${C_RESET}"
     printf '%s\n' "$(vl_truncate "$left" "$VL_COLS")"
   else
@@ -478,7 +568,7 @@ vl_notify() {
 vl_spinner_start() {
   local label="${1:-Working}"
   vl_spinner_stop "" >/dev/null 2>&1 || true
-  if [[ "${VOIDLINK_ANIM:-1}" == "0" ]] || ! vl_has_tty; then
+  if ! vl_anim_ok; then
     if [[ "${VOIDLINK_JSON_STDOUT:-0}" == "1" ]]; then
       printf '  %b%s%b %s...\n' "$C_MUTED" "$G_PTR" "$C_RESET" "$label" >&2
     else
