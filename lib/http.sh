@@ -142,7 +142,7 @@ _vl_http_request_impl() {
 
   # Build curl -K config in memory; single-quoted values cannot break out because
   # keys/tokens are validated to contain no quotes/CR/LF/backslashes.
-  local auth_header="" org_header=""
+  local auth_header="" org_header="" gh_header=""
   case "$auth_mode" in
     cloud)
       [[ -n "${VL_OH_KEY:-}" ]] || { VL_LAST_HTTP_KIND="no_auth"; VL_LAST_HTTP_ERROR="No OpenHands API key loaded"; return 96; }
@@ -165,6 +165,15 @@ _vl_http_request_impl() {
           ;;
       esac
       auth_header="header = \"X-Session-API-Key: ${VL_SESSION_KEY}\""
+      ;;
+    github)
+      [[ -n "${VL_GH_TOKEN:-}" ]] || { VL_LAST_HTTP_KIND="no_auth"; VL_LAST_HTTP_ERROR="No GitHub token loaded"; return 96; }
+      case "$VL_GH_TOKEN" in *[\"\'\\]*|*$'\r'*|*$'\n'*)
+        VL_LAST_HTTP_KIND="bad_credential"; VL_LAST_HTTP_ERROR="GitHub token contains illegal characters"; return 96
+        ;;
+      esac
+      auth_header="header = \"Authorization: Bearer ${VL_GH_TOKEN}\""
+      gh_header="header = \"X-GitHub-Api-Version: 2022-11-28\""
       ;;
     bridge)
       [[ -n "${VL_BRIDGE_BASIC:-}" ]] || { VL_LAST_HTTP_KIND="no_bridge"; VL_LAST_HTTP_ERROR="No sandbox bridge token loaded"; return 96; }
@@ -195,8 +204,9 @@ header = \"User-Agent: VOIDLINK-Termux/${VOIDLINK_VERSION}\""
 
   [[ -n "$auth_header" ]] && cfg+=$'\n'"$auth_header"
   [[ -n "$org_header" ]] && cfg+=$'\n'"$org_header"
+  [[ -n "$gh_header" ]] && cfg+=$'\n'"$gh_header"
   if [[ -n "$body_file" ]] && (( extra_ct )); then
-    cfg+=$'\n''header = "Content-Type: application/json"'
+    cfg+=$'\n''header = "Content-Type: '"${VOIDLINK_HTTP_CONTENT_TYPE:-application/json}"'"'
   fi
 
   while (( attempt < max_attempts )); do

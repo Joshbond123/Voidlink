@@ -145,6 +145,7 @@ def make_cli_env(home: pathlib.Path, base: str) -> dict:
         "VOIDLINK_ANIM": "0",
         "VOIDLINK_NO_PAUSE": "1",
         "VOIDLINK_AUTO_REFRESH": "0",
+        "VOIDLINK_SKIP_GITHUB_PROMPT": "1",
         "LC_ALL": "C.UTF-8",
     })
     return env
@@ -466,6 +467,7 @@ def run_pty_phase(mock: MockServer, work: pathlib.Path) -> None:
         "VOIDLINK_ANIM": "0",
         "VOIDLINK_NO_DIALOG": "1",
         "VOIDLINK_AUTO_REFRESH": "1",
+        "VOIDLINK_SKIP_GITHUB_PROMPT": "1",
         "TERM": "xterm-256color",
         "LC_ALL": "C.UTF-8",
     })
@@ -632,6 +634,18 @@ def run_pty_phase(mock: MockServer, work: pathlib.Path) -> None:
         borders_ok = all(len(ln) <= 48 for ln in cap.screen.display)
         check("48x20 soft-keyboard HUD fits terminal width with intact borders",
               borders_ok and ("VOIDLINK" in cap.plain_text()), cap.plain_text())
+
+        # Code-drawn crimson wolf sigil (image wallpapers cannot render in Termux).
+        check("48x20 dashboard renders the code-drawn wolf sigil",
+              "\u25c9" in cap.plain_text() or "oVo" in cap.plain_text(), cap.plain_text()[:400])
+
+        # Idle must NOT redraw: the HUD shows a live age/uptime that would change on
+        # any periodic repaint, so an identical screen after 8s proves stability.
+        before = cap.plain_text()
+        settle(child, cap, 8.0)
+        after = cap.plain_text()
+        check("dashboard does not auto-refresh while idle (screen stable for 8s)",
+              before == after, "before=%r after=%r" % (before[-300:], after[-300:]))
 
         child.send("12\r")
         child.expect(pexpect.EOF, timeout=20)

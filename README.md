@@ -242,6 +242,63 @@ Bootstrap also verifies *what* is listening before trusting it:
 Diagnostics ([10]) shows the resolved `BRIDGE` line as `PASS (WORKER_1:12000, agent 3.0.0,
 root=sudo)` plus a live `pty` probe, so a degraded link is visible instead of hidden.
 
+### Reconnect speed (warm resume)
+
+A reconnect used to cost ~20–30 s even when nothing had changed. Three avoidable round trips
+were responsible, and each is now skipped when the previous state is still provably valid:
+
+| Step | Before | Now |
+|---|---|---|
+| Conversation start (`POST /conversations`) on every connect | Sandbox re-enters `SETTING_UP_SKILLS` for ~17 s | Skipped when `GET /alive` on the agent-server already answers: the conversation is serving, restarting it only re-initializes skills |
+| `/ssh/ensure` re-provision on every connect | reinstalls/restarts `sshd` (~4 s) | One live `ssh` round trip when the cached SSH coordinates belong to this sandbox; `/ssh/ensure` only on mismatch |
+| Agent re-upload on every connect | streams `vl_agent` again (~2 s) | Cached `agent_sha` + healthy `/health` on the known worker port reuses the running agent |
+
+Measured on a real Cloud sandbox (Termux-equivalent shell): **25.7 s → 1.8 s** warm connect,
+**7.4 s** to resume a paused sandbox. Cold provisioning is unchanged (it must create the
+sandbox). `VOIDLINK_DEBUG=1` plus `~/.local/state/voidlink/logs/voidlink.log` shows which
+path was taken (`Warm resume: agent-server already serving`, `Reused healthy vl_agent`).
+
+### Sandbox disk resets (container replacement)
+
+The platform can replace a sandbox's container (node drain, runtime upgrade, pod restart) while
+keeping the same sandbox id. Everything installed inside the previous writable layer is gone,
+which is exactly the "my installs disappeared" symptom.
+
+VOIDLINK now writes a random `disk_id` marker to
+`$HOME/.local/state/voidlink/disk_id` inside the sandbox and stores the same value locally.
+Every connect compares them (in the same exec it already uses, so no extra round trip):
+
+* **Same id** → nothing to do.
+* **Marker missing or different** → the writable layer was reset. VOIDLINK logs
+  `Sandbox disk was reset (container replaced)`, reports `recovery_status=CONTAINER_REPLACED`
+  in `status --json` and the dashboard, and — when a vault is configured — runs the same
+  encrypted auto-restore used for replacement sandboxes. Without a vault it says so plainly
+  instead of pretending the environment is intact.
+
+The notice is reported once; the next clean connect clears it.
+
+### GitHub-backed sandbox persistence
+
+A sandbox's writable layer is not durable. When the platform replaces the container, `$HOME`,
+installed packages and files disappear even though the sandbox id is unchanged. `voidlink
+github` keeps a versioned snapshot in a **private** GitHub repository (`voidlink-sandbox`) as
+release assets and restores it automatically into a reset or newly provisioned sandbox.
+
+- **First run:** after the OpenHands key, VOIDLINK offers GitHub setup. A classic PAT with
+  `repo` scope is enough; the token stays on the phone (`0600`) and never enters the sandbox,
+  argv, logs or `state.json`. A private repo is created or reused automatically.
+- **What is captured:** `$HOME`, `/opt`, `/usr/local` and apt source lists by default
+  (override with `VOIDLINK_PERSIST_PATHS`). Caches and `node_modules` are excluded.
+- **When it runs:** after a connect when the last snapshot is older than 15 minutes, before a
+  pause, and on demand. The newest 3 snapshots are kept.
+- **Restore:** on a new sandbox, a reset disk, or an explicit `voidlink replace`, the newest
+  snapshot is downloaded and extracted as root before the connection is reported.
+- **Commands:** `voidlink github status | setup | snapshot [note] | restore [tag] | disable |
+  forget`.
+- **Safety:** snapshots can contain credentials, so uploads to a public repo are refused
+  (`VOIDLINK_GH_ALLOW_PUBLIC=1` overrides only if you accept that risk). The archive is capped
+  at 900 MB (`VOIDLINK_PERSIST_MAX_MB`).
+
 ### WebSocket client selection (why `websocat: error running` happened)
 
 `/ws/pty` and `/ws/tunnel` are protected by HTTP Basic (`voidlink:<bridge token>`). Each client

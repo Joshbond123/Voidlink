@@ -433,6 +433,11 @@ vl_vault_menu() {
     vl_kv "SNAPSHOT" "${VL_VAULT_LAST_SNAPSHOT:0:20}  ${C_MUTED}verified:${VL_VAULT_VERIFIED_AT:-never}${C_PANEL}"
     vl_kv "AUTO SNAP" "$( (( VL_VAULT_AUTO_ON_PAUSE )) && printf 'ON (before idle/manual pause & rotation)' || printf 'OFF' )"
     vl_kv "RESTORE" "$(vl_state_get last_restore_status NONE)  ${C_MUTED}$(vl_state_get last_restore_at "")${C_PANEL}"
+    if vl_gh_enabled; then
+      vl_kv "GITHUB" "${C_OK}${G_DOT_ON} $(vl_state_get github_repo "-")${C_PANEL} ${C_MUTED}snap:$(vl_state_get github_last_snapshot_at never | cut -c1-16)${C_PANEL}"
+    else
+      vl_kv "GITHUB" "${C_WARN}off${C_PANEL} ${C_MUTED}zero-config persistence via a private repo${C_PANEL}"
+    fi
     vl_panel_line "${C_MUTED}Data streams directly sandbox ↔ vault. Nothing is stored on this phone.${C_PANEL}"
     vl_panel_end
     printf '\n'
@@ -444,12 +449,14 @@ vl_vault_menu() {
     vl_panel_line "  ${C_CRIMSON}[5]${C_PANEL} Toggle auto-backup before pause/rotation  [$( (( VL_VAULT_AUTO_ON_PAUSE )) && printf 'ON' || printf 'OFF' )]"
     vl_panel_line "  ${C_CRIMSON}[6]${C_PANEL} Forget saved vault passphrase on this phone"
     vl_panel_line "  ${C_CRIMSON}[7]${C_PANEL} Disable vault (pause/resume persistence only)"
+    vl_panel_line "  ${C_CRIMSON}[8]${C_PANEL} GitHub persistence (private repo, auto-restore on new sandbox)"
     vl_panel_line "  ${C_MUTED}[0]${C_PANEL} Back"
     vl_panel_end
     vl_read_line "\n  ${C_CRIMSON}${C_BOLD}VAULT${C_RESET} ${C_MUTED}▸${C_RESET} " choice || return 0
     choice="${choice//[$' \t\r']/}"
     case "$choice" in
       0|"") return 0 ;;
+      8) vl_menu_github ;;
       1) vl_vault_setup_restic; vl_pause ;;
       2) vl_vault_setup_archive; vl_pause ;;
       3)

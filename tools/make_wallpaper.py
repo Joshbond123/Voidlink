@@ -23,6 +23,7 @@ CRIMSON_DIM = (120, 14, 34)
 ICE = (0, 229, 255)
 TEXT = (232, 234, 237)
 MUTED = (120, 132, 145)
+EMBER = (255, 138, 60)
 
 FONT = {
     "A": ("01110", "10001", "10001", "11111", "10001", "10001", "10001"),
@@ -141,27 +142,58 @@ def draw_line(px, x0, y0, x1, y1, color, width, alpha):
             y0 += sy
 
 
-def draw_emblem(px):
+def fill_circle(px, cx, cy, radius, color, alpha):
+    for oy in range(-radius, radius + 1):
+        for ox in range(-radius, radius + 1):
+            if ox * ox + oy * oy <= radius * radius:
+                blend(px, cx + ox, cy + oy, color, alpha)
+
+
+def stroke(px, points, color, width, alpha, closed=False):
+    pts = list(points) + ([points[0]] if closed else [])
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        draw_line(px, x0, y0, x1, y1, color, width, alpha)
+
+
+def draw_wolf(px):
+    """Crimson wolf head sigil — the same mark the TUI draws with box glyphs."""
     cx = W // 2
-    top = 150
-    bottom = 430
-    left = cx - 132
-    right = cx + 132
-    # Outer glow then the solid strokes: a sharp "V" cut from the circuit.
-    for width, color, alpha in ((34, CRIMSON_DIM, 0.18), (18, CRIMSON, 0.9), (6, (255, 120, 140), 0.55)):
-        draw_line(px, left, top, cx, bottom, color, width, alpha)
-        draw_line(px, right, top, cx, bottom, color, width, alpha)
-    # Ice nodes at the three vertices.
-    for nx, ny in ((left, top), (right, top), (cx, bottom)):
-        for oy in range(-9, 10):
-            for ox in range(-9, 10):
-                d = ox * ox + oy * oy
-                if d <= 81:
-                    blend(px, nx + ox, ny + oy, ICE, 0.55 if d <= 25 else 0.2)
-    # Thin scan rule under the emblem.
+    # Widest contour first (glow), then the crisp crimson stroke on top.
+    contour = [
+        (cx - 150, 150),   # left ear tip
+        (cx - 176, 330),   # left cheek
+        (cx - 140, 400),   # left jaw
+        (cx - 64, 452),    # chin
+        (cx, 470),         # muzzle point
+        (cx + 64, 452),
+        (cx + 140, 400),
+        (cx + 176, 330),
+        (cx + 150, 150),   # right ear tip
+        (cx + 96, 236),    # right inner ear base
+        (cx + 44, 300),    # forehead
+        (cx - 44, 300),
+        (cx - 96, 236),
+    ]
+    for width, color, alpha in ((30, CRIMSON_DIM, 0.16), (14, CRIMSON, 0.92), (5, (255, 120, 140), 0.5)):
+        stroke(px, contour, color, width, alpha, closed=True)
+    # Inner ears.
+    for width, color, alpha in ((10, CRIMSON_DIM, 0.5), (4, CRIMSON, 0.75)):
+        stroke(px, [(cx - 150, 150), (cx - 120, 262)], color, width, alpha)
+        stroke(px, [(cx + 150, 150), (cx + 120, 262)], color, width, alpha)
+    # Ice eyes inside crimson sockets, ember muzzle between them.
+    for ex in (cx - 72, cx + 72):
+        fill_circle(px, ex, 336, 26, CRIMSON_DIM, 0.55)
+        fill_circle(px, ex, 336, 17, ICE, 0.95)
+        fill_circle(px, ex, 336, 7, (255, 255, 255), 0.9)
+    stroke(px, [(cx, 372), (cx - 18, 414), (cx + 18, 414)], EMBER, 5, 0.95, closed=True)
+    # Nose bridge and brow ridge keep the head reading as a wolf, not a cat.
+    stroke(px, [(cx, 306), (cx, 366)], CRIMSON, 4, 0.8)
+    stroke(px, [(cx - 104, 296), (cx - 30, 322)], CRIMSON, 5, 0.85)
+    stroke(px, [(cx + 104, 296), (cx + 30, 322)], CRIMSON, 5, 0.85)
+    # Scan rule under the sigil.
     for x in range(cx - 220, cx + 220):
-        blend(px, x, 500, CRIMSON, 0.35)
-        blend(px, x, 501, CRIMSON_DIM, 0.2)
+        blend(px, x, 520, CRIMSON, 0.35)
+        blend(px, x, 521, CRIMSON_DIM, 0.2)
 
 
 def draw_text(px, text, cx, top, scale, color, alpha=1.0, tracking=1):
@@ -225,7 +257,7 @@ def main():
     px = make_canvas()
     draw_grid(px)
     draw_traces(px)
-    draw_emblem(px)
+    draw_wolf(px)
     draw_text(px, "VOIDLINK", W // 2, 540, 8, TEXT)
     draw_text(px, "OPENHANDS SANDBOX UPLINK", W // 2, 612, 2, MUTED, tracking=2)
     draw_text(px, "TERMUX", W // 2 - 120, 660, 2, CRIMSON, alpha=0.85)

@@ -239,6 +239,8 @@ source "$REPO_ROOT/lib/auth.sh"
 source "$REPO_ROOT/lib/cloud.sh"
 # shellcheck source=../lib/transport.sh
 source "$REPO_ROOT/lib/transport.sh"
+# shellcheck source=../lib/github.sh
+source "$REPO_ROOT/lib/github.sh"
 # shellcheck source=../lib/vault.sh
 source "$REPO_ROOT/lib/vault.sh"
 # shellcheck source=../lib/provision.sh

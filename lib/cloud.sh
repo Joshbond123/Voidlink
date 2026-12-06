@@ -373,6 +373,18 @@ vl_cloud_ensure_running() {
             if [[ -z "${VL_RUNTIME_URL:-}" || -z "${VL_SESSION_KEY:-}" ]]; then
               vl_cloud_wait_sandbox_running "$VL_SANDBOX_ID" 60 || return $?
             fi
+            # Warm resume: a live agent-server means no conversation restart is needed.
+            # Re-running the start task pushes the sandbox through SETTING_UP_SKILLS
+            # (~17s) and re-initializes a conversation that is already serving.
+            if [[ -n "${VL_CONVERSATION_ID:-}" && -n "${VL_RUNTIME_URL:-}" \
+                  && -n "${VL_SESSION_KEY:-}" ]] && vl_rt_alive; then
+              vl_log INFO "Warm resume: agent-server already serving; skipping conversation start"
+              vl_state_merge "$(jq -nc --arg s "$VL_SANDBOX_ID" --arg c "$VL_CONVERSATION_ID" \
+                '{sandbox_id:$s, conversation_id:$c, api_gen:"v1"}')" || true
+              VL_WAS_ROTATED=0
+              VL_WARM_SKIP=1
+              return 0
+            fi
             ;;
           PAUSED)
             VL_SANDBOX_STATUS="STARTING"

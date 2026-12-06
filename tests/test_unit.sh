@@ -31,6 +31,8 @@ source "$REPO_ROOT/lib/auth.sh"
 source "$REPO_ROOT/lib/cloud.sh"
 # shellcheck source=../lib/transport.sh
 source "$REPO_ROOT/lib/transport.sh"
+# shellcheck source=../lib/github.sh
+source "$REPO_ROOT/lib/github.sh"
 # shellcheck source=../lib/vault.sh
 source "$REPO_ROOT/lib/vault.sh"
 # shellcheck source=../lib/provision.sh
@@ -337,6 +339,46 @@ if [[ "$argv_out" == *"--basic-auth"* ]] \
 else
   t_fail "argv=$(printf '%q ' $argv_out)"
 fi
+
+t_begin "websocat argv adds --autoreconnect-delay-millis when the client advertises it"
+VL_WS_WEBSOCAT_RECONNECT=1
+VL_WS_WEBSOCAT_PING=0
+rc_argv="$(VOIDLINK_TEST_WS_TRANSPORT=websocat vl_ws_client_argv 'wss://example.invalid/ws/pty' | tr '\0' '\n')"
+VL_WS_WEBSOCAT_RECONNECT=0
+old_argv="$(VOIDLINK_TEST_WS_TRANSPORT=websocat vl_ws_client_argv 'wss://example.invalid/ws/pty' | tr '\0' '\n')"
+if [[ "$rc_argv" == *"--autoreconnect-delay-millis=250"* && "$old_argv" != *"--autoreconnect"* ]]; then
+  t_ok
+else
+  t_fail "with=$rc_argv without=$old_argv"
+fi
+
+t_begin "spinner animation is opt-in (VOIDLINK_ANIM=1) and never runs on captured stdout"
+a_default="$( (unset VOIDLINK_ANIM; if vl_anim_ok; then echo on; else echo off; fi) )"
+# Captured stdout (no TTY) must stay silent even when the user opted in.
+a_on="$(VOIDLINK_ANIM=1 REPO_ROOT="$REPO_ROOT" bash -c 'source "$REPO_ROOT/lib/core.sh"; source "$REPO_ROOT/lib/ui.sh"; if vl_anim_ok; then echo on; else echo off; fi' > "$WORK/anim_probe.out" 2>&1; cat "$WORK/anim_probe.out")"
+if [[ "$a_default" == "off" && "$a_on" == "off" ]]; then
+  t_ok
+else
+  t_fail "default=$a_default forced=$a_on"
+fi
+
+t_begin "wolf sigil banner never exceeds the terminal width (36/48/80/100 cols)"
+wolf_bad=""
+for c in 36 48 80 100; do
+  out="$(VOIDLINK_FORCE_COLOR=1 TERM=xterm-256color LC_ALL=C.UTF-8 VL_COLS=$c VL_LINES=30 VL_W=$(( c - 2 )) \
+    bash -c 'for l in core ui; do source "$REPO_ROOT/lib/$l.sh"; done; vl_ui_init; VL_COLS='"$c"' VL_LINES=30 VL_W=$(( '"$c"' - 2 )); vl_render_wallpaper_banner')"
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    (( $(vl_visible_len "$line") <= c )) || wolf_bad+="[${c}c]$(vl_visible_len "$line") "
+  done <<< "$out"
+done
+if [[ -z "$wolf_bad" ]]; then t_ok; else t_fail "overflow: $wolf_bad"; fi
+
+t_begin "fast resume & cached SSH require state from the SAME sandbox"
+VL_SANDBOX_ID="sbx-new"
+fast_rc=0; vl_bridge_fast_resume "deadbeef" || fast_rc=$?
+ssh_rc=0; vl_ssh_try_cached 0 || ssh_rc=$?
+if (( fast_rc != 0 && ssh_rc != 0 )); then t_ok; else t_fail "fast=$fast_rc ssh=$ssh_rc"; fi
 
 t_begin "python3 transport argv runs the bundled stdlib client"
 VL_WS_WEBSOCAT_PING=0

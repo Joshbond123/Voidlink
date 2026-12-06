@@ -77,6 +77,7 @@ run_suite "Agent protocol, binary PTY, WS tunnel, vault & idle semantics" "$SYS_
 run_suite "Cloud v1/org/v0/revocation & watchdog auto-pause (mock)" bash tests/test_cloud_local.sh
 run_suite "Termux installer / uninstaller (noexec + CRLF + purge)" bash tests/test_installer.sh
 run_suite "Wallpaper asset, Termux:API apply, boot persistence & uninstall" bash tests/test_wallpaper.sh
+run_suite "GitHub sandbox persistence (private repo, snapshot, restore, autosave)" bash tests/test_github_persist.sh
 
 PY_BIN="${VOIDLINK_TEST_PYTHON:-}"
 if [[ -z "$PY_BIN" ]]; then
